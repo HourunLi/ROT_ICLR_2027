@@ -22,22 +22,58 @@ Proposed additions:
 1. Logical order matters. Construct negative samples by changing the order of
    rendered reasoning images/steps. Use VideoComp-style hierarchical pairwise
    preference, not flat triplet: positive > mild negative > severe negative.
-   The implementation now treats missing `negative_ranks` as an error when
+   The implementation treats missing `negative_ranks` as an error when
    hierarchy training is enabled, rather than silently dropping the hierarchy
-   term.
+   term. `order_margin`/`hierarchy_margin` are compared against a similarity
+   gap averaged over the token sequence, so their achievable value shrinks
+   roughly as O(1/tokens) for a localized corruption like one adjacent swap.
+   Call `estimate_order_margin_ceiling(tokens)` before trusting the library
+   defaults at RoT's real 32-64 token scale; they were only validated against
+   4-8 token unit tests and are mathematically unreachable at 32-64 tokens for
+   adjacent-swap negatives.
 2. Point-to-point alignment may be too strict. Generate multiple latent tokens
    and align each sample's generated-token set with its own rendered visual
    target-token set. This repo implements Chamfer token coverage and per-sample
    MMD, but the stage-1 set term is disabled by default and requires explicit
    content-only/position-stripped views when enabled. Chamfer and MMD are both
    permutation-invariant; feeding the ordered RoT stream directly would still
-   conflict with the order-sensitive preference objective. Clone/detach and
-   mean-centering are explicitly treated as invalid fake content views.
+   conflict with the order-sensitive preference objective. Identity,
+   clone/detach, and any per-token affine transform (uniform rescaling and
+   mean-centering included) are explicitly rejected as invalid fake content
+   views, because all of them are invertible per token and therefore leak full
+   order information. This is a runtime lint over the most common accidental
+   reuses, not a proof of permutation invariance for an arbitrary distinct
+   view -- see "Open Research Questions" below for why that is not fully
+   decidable from a static tensor pair, and why set-level alignment may be in
+   tension with idea 1 for this specific domain.
 3. Autoregressive generation accumulates bias. The earlier TF-to-SF wording was
    misleading. The Self-Forcing paper replaces teacher-forced frame-wise
    matching with inference-like rollout plus holistic distributional objectives.
    This repo therefore exposes only a rollout-level alignment hook; it does not
    implement the paper's DMD/SiD/GAN losses.
+
+## Open Research Questions (Not Implementation Bugs)
+
+These cannot be resolved by more runtime checks; they need an architecture
+decision and/or an ablation result from whoever wires this into official RoT.
+
+- **Is a permutation-invariant set loss even appropriate for reasoning-step
+  tokens?** MoFlow's IMLE motivation is K *independent, exchangeable*
+  stochastic hypotheses of one scene. RoT's K latent tokens are steps in a
+  *sequential* reasoning chain -- not exchangeable in that sense. A shuffled
+  chain is exactly the failure mode idea 1 targets, precisely because
+  individually-plausible steps in the wrong order still look locally valid; a
+  set-level loss cannot see that by construction. Do not enable
+  `set_alignment_weight` without an ablation confirming order-disruption
+  accuracy does not regress.
+- **What would a genuine content-only/position-stripped view even look like
+  here?** `_reject_ordered_view_leakage` (`rot_extensions/losses.py`) can only
+  reject views reconstructible from the ordered stream via a per-sample,
+  per-feature affine map -- it cannot certify that a distinct, non-affine
+  (e.g. learned) view has actually discarded positional information. That is
+  not a gap we can close with more numerical heuristics: whether a projection
+  head has forgotten "which position produced this row" is a property of how
+  it was trained/architected, not of its output values in isolation.
 
 ## Implemented Files
 
@@ -47,8 +83,11 @@ Proposed additions:
   `make_order_negatives`, severity/rank metadata, JSON mapping helpers, and
   rank tensorization helpers for collators.
 - `rot_extensions/losses.py`: `ROTAlignmentLoss` with point alignment,
-  hierarchical preference loss, explicit content-view Chamfer/MMD, and rollout
-  alignment.
+  hierarchical preference loss, explicit content-view Chamfer/MMD, rollout
+  alignment, and `estimate_order_margin_ceiling` for margin calibration. MMD's
+  kernel matrices are computed with one batched `torch.cdist` call instead of
+  a per-sample Python loop (bandwidth resolution stays a small per-sample loop
+  since it needs a ragged, per-sample median that does not vectorize cleanly).
 - `rot_extensions/self_forcing.py`: rollout scheduler plus diagnostic drift
   helper. `SelfForcing*` names remain only as compatibility aliases.
 - `scripts/prepare_order_negatives.py`: expands JSONL data with order
@@ -132,18 +171,26 @@ python scripts/prepare_order_negatives.py \
    `negative_rank_tensor` after grouping negatives; do not rely on the loss to
    infer ranks from tensor order.
 5. Leave `set_alignment_weight=0.0` until the model/trainer exposes a real
-   content-only or position-stripped view. Once it exists, feed that view into
-   `set_predicted_tokens` and `set_target_tokens`. Keep positional/order
-   information for the preference loss. The code rejects identity, clone/detach,
-   and per-sequence offset transforms such as mean-centering, but it cannot
-   prove semantic position stripping for arbitrary learned views; that remains
-   an architecture contract to validate by ablation.
+   content-only or position-stripped view, *and* an order-disruption ablation
+   confirms enabling it does not regress order sensitivity (see "Open Research
+   Questions"). Once it exists, feed that view into `set_predicted_tokens` and
+   `set_target_tokens`. Keep positional/order information for the preference
+   loss. The code rejects identity, clone/detach, and any per-token affine
+   transform (uniform rescaling and mean-centering included), but it cannot
+   prove semantic position stripping for arbitrary non-affine learned views;
+   that remains an architecture contract to validate by ablation.
 6. In stage 2, only enable `rollout_alignment_weight` after the architecture has
    a real self-generated rollout. Pass `rollout_tokens` and a detached
    `rollout_target_tokens` distribution/sequence target. Avoid scheduled
    sampling-style index-wise correction.
 7. Log `loss_out.metrics()` to watch the balance of point, preference,
    set-alignment, and rollout terms.
+8. Before trusting `order_margin`/`hierarchy_margin` at your real token count,
+   run `estimate_order_margin_ceiling(tokens=<your real count>)` and lower the
+   margins if the estimate is below them; otherwise `loss/preference` will
+   plateau at a non-zero floor for adjacent-swap negatives regardless of model
+   quality, and it will look like a training failure when it is a
+   scale/margin mismatch.
 
 ## Near-Term TODOs
 
@@ -156,16 +203,87 @@ python scripts/prepare_order_negatives.py \
   current order-aware preference loss.
 - Decide whether the set-alignment view should be produced by a learned
   content projection, by dropping positional channels, or by a separate token
-  head. Until then, keep stage-1 set alignment disabled. Do not document
-  mean-centering as a content-only construction.
+  head. Until then, keep stage-1 set alignment disabled. Do not document any
+  per-token affine transform (mean-centering, rescaling, ...) of the ordered
+  stream as a content-only construction -- `_reject_ordered_view_leakage` will
+  reject it, and even if it did not, it would not actually strip order info.
 - Design a true Self-Forcing-inspired RoT stage only if full rollout sequences
   and holistic distributional supervision are available.
 - Run a small ablation:
   `RoT`, `RoT + hierarchical preference`, `RoT + preference + Chamfer`, and
-  `RoT + preference + Chamfer + rollout`.
+  `RoT + preference + Chamfer + rollout`. Include order-disruption accuracy in
+  every arm, not just final-answer accuracy -- this is the ablation that
+  would tell us whether set alignment is safe to enable (see "Open Research
+  Questions").
 - Sweep `preference_transition_weight`; higher values emphasize order
   transitions and reduce overlap with the pointwise alignment term.
+- Run `estimate_order_margin_ceiling` at the real latent-token count (32 and
+  64, per the RoT paper's GSM8k-Aug/MATH configurations) and pick
+  `order_margin`/`hierarchy_margin` accordingly, rather than reusing the
+  library defaults tuned only against short unit tests.
 - Evaluate both final answer accuracy and order-disruption accuracy.
+
+## Audit History
+
+This package has been through several rounds of adversarial code audit
+(static reading, empirical scripts run against the actual tensors, and full
+test-suite execution). Findings and fixes, newest first, for whoever picks
+this up next:
+
+- **Round 4 (this round):** Generalized the content-view leakage check from
+  "reject a constant per-sequence additive offset" to "reject any per-sample,
+  per-feature affine map" (`scale * ordered + offset`), since a pure uniform
+  rescale (e.g. `predicted_tokens * 2.7`) leaked exactly as much order
+  information as mean-centering did but was not being caught. Guarded the new
+  check to skip sequences shorter than 4 tokens, because a 2-parameter affine
+  fit is trivially exact for 2 data points regardless of whether the tensors
+  are actually related -- without the guard, short toy sequences would have
+  been false-flagged. Added `estimate_order_margin_ceiling` after discovering
+  (via Monte Carlo simulation) that the default `order_margin=0.2` is
+  unreachable for adjacent-swap negatives at RoT's real 32-64 token scale
+  (empirical ceiling ~0.04-0.08), even though it is easily satisfied at the
+  4-8 token scale this repo's unit tests use. Vectorized
+  `maximum_mean_discrepancy`'s kernel computation with batched `torch.cdist`
+  (verified bit-for-bit identical outputs and gradients against the original
+  per-sample loop before replacing it).
+- **Round 3:** `_resolve_content_set_tokens`'s "distinct tensor" check used
+  Python `is` identity, which `.clone()`/`.detach()` trivially bypass while
+  preserving full order information. The repo's own test demonstrating "how
+  to build a content view" used mean-centering, which is an invertible affine
+  map and therefore does not strip order information despite looking
+  different numerically. Fixed by adding `_reject_ordered_view_leakage`
+  (later generalized in round 4) and rewriting the test to use a genuinely
+  independent, differently-shaped tensor.
+- **Round 2:** The hierarchical hierarchy term silently evaluated to zero
+  whenever `negative_ranks` was omitted, degrading to the old flat-triplet
+  behavior with no warning. `rollout_holistic_alignment_loss` was defined but
+  never called from `forward()` (dead code duplicating inline logic).
+  `compute_token_distance_weights`, kept as a "compatibility" alias, silently
+  returned wrong-shaped, wrong-semantics output for continuous embeddings
+  passed with its old keyword arguments. Fixed by requiring `negative_ranks`
+  explicitly (`require_negative_ranks`), wiring `rollout_holistic_alignment_loss`
+  into `forward()`, and hard-removing the unsafe alias in favor of
+  `binary_token_drift`, which now validates dtype/shape.
+- **Round 1:** The original MMD implementation flattened the batch and token
+  axes together before computing kernels, so it silently computed one
+  batch-pooled two-sample test across unrelated questions instead of a
+  per-sample set comparison. The original triplet loss treated all negative
+  types (reverse/rotate/adjacent-swap) as an undifferentiated flat set, losing
+  VideoComp's actual contribution (the *hierarchical* severity ranking). The
+  order-disrupted negative sampler's candidate ordering plus the default
+  `max_negatives_per_sample=3` meant `include_rotation=True` was silently dead
+  code, and adjacent-swap negatives only ever came from the first two
+  positions of the chain regardless of its length. The "Self-Forcing"
+  implementation did index-wise, distance-weighted regression of self-forced
+  tokens back toward teacher-forced tokens -- structurally the frame-wise
+  matching the Self-Forcing paper argues *against*, not the holistic
+  distribution-matching rollout the paper actually proposes; it also did not
+  detach the teacher-forced target, risking gradient leakage into the
+  reference trajectory. Fixed across rounds 1-2 by making MMD per-sample,
+  adding severity-ranked hierarchical preference, spreading negative-sampling
+  candidates across severities and chain positions, and replacing the
+  distance-weighted correction with the (paper-honest) rollout hook described
+  above.
 
 ## Design Rationale
 

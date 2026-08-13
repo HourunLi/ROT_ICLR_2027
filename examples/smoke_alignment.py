@@ -16,7 +16,12 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from rot_extensions import ROTAlignmentConfig, ROTAlignmentLoss, RolloutAlignmentConfig
+from rot_extensions import (
+    ROTAlignmentConfig,
+    ROTAlignmentLoss,
+    RolloutAlignmentConfig,
+    estimate_order_margin_ceiling,
+)
 
 
 def main() -> None:
@@ -56,6 +61,20 @@ def main() -> None:
     )
     for key, value in output.metrics().items():
         print(f"{key}: {value:.6f}")
+
+    print()
+    print("order_margin calibration (Monte Carlo ceiling for adjacent-swap gaps):")
+    for rot_tokens in (tokens, 32, 64):
+        ceiling = estimate_order_margin_ceiling(rot_tokens, trials=128)
+        status = "OK" if ceiling >= loss_fn.config.order_margin else "UNREACHABLE at default order_margin"
+        print(f"  tokens={rot_tokens:3d}  ceiling={ceiling:.4f}  [{status}]")
+    print(
+        "This toy example uses tokens=4, where the default margin is easy to "
+        "satisfy. RoT's real latent-token counts (32/64) are much longer, so "
+        "the same margin is likely unreachable there -- see the docstring on "
+        "`hierarchical_preference_loss` and docs/HANDOFF.md before reusing "
+        "these defaults at real scale."
+    )
 
 
 if __name__ == "__main__":

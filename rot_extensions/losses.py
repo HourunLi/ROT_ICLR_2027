@@ -202,6 +202,18 @@ def hierarchical_preference_loss(
     The first term prefers the positive sequence over every negative. The second
     term preserves negative severity ordering, e.g. adjacent swap should remain
     closer than rotation, which should remain closer than full reverse.
+
+    `order_margin` and `hierarchy_margin` are compared against
+    `order_aware_sequence_similarity` gaps, which are averaged over the token
+    (and token-transition) axis. A single localized corruption such as one
+    adjacent swap only perturbs O(1) of those positions, so the achievable gap
+    shrinks roughly as O(1/tokens) as the sequence gets longer, even for a
+    perfectly trained model. Margins validated against short sequences (e.g.
+    this repo's 4-8 token unit tests) can be mathematically unreachable at
+    RoT's real latent-token counts (32 or 64), leaving `loss/preference` with a
+    non-zero floor for adjacent-swap negatives that no amount of training
+    removes. Call `estimate_order_margin_ceiling(your_token_count)` before
+    trusting the default margins at your real scale.
     """
 
     if negative_tokens.dim() == 3:
@@ -294,6 +306,78 @@ def order_aware_sequence_similarity(
     return (1.0 - transition_weight) * aligned + transition_weight * transition
 
 
+def estimate_order_margin_ceiling(
+    tokens: int,
+    dim: int = 32,
+    *,
+    corruption: str = "adjacent_swap",
+    transition_weight: float = 0.5,
+    trials: int = 256,
+    device: "torch.device | str | None" = None,
+) -> float:
+    """Monte Carlo ceiling for `order_aware_sequence_similarity` gaps.
+
+    Estimates, for random Gaussian token sequences of length `tokens`, the
+    expected `similarity(x, x) - similarity(x, corrupted(x))` gap for the
+    requested corruption type. This is the gap a *perfectly trained* model
+    could realistically reach (predicted tokens exactly equal to the correct
+    rendering), so it is an upper bound on what `order_margin` or
+    `hierarchy_margin` can achieve for that corruption at this token count.
+
+    `corruption="adjacent_swap"` is the recommended check: it is the mildest
+    corruption this repo generates (see `negative_sampling.NegativeSampleConfig`)
+    and therefore gives the smallest, most binding ceiling. If a configured
+    margin exceeds this estimate, `positive_vs_negative` in
+    `hierarchical_preference_loss` will have a non-zero floor for adjacent-swap
+    negatives regardless of model quality -- not a sign of a bug, but a
+    scale/margin mismatch worth knowing about before spending a training run
+    on it.
+
+    This is a diagnostic over random (untrained) embeddings, not a property of
+    any specific model. Treat the result as a rough scale check, not an exact
+    bound: a trained model's actual token geometry can differ from Gaussian
+    noise.
+    """
+
+    if torch is None:
+        raise ModuleNotFoundError("PyTorch is required for margin calibration")
+    if tokens < 2:
+        raise ValueError("`tokens` must be at least 2 to define an ordering")
+    if trials < 1:
+        raise ValueError("`trials` must be at least 1")
+
+    gaps = torch.empty(trials, device=device)
+    for trial in range(trials):
+        anchor = torch.randn(1, tokens, dim, device=device)
+        corrupted = _apply_corruption(anchor, corruption)
+        same = order_aware_sequence_similarity(anchor, anchor, transition_weight=transition_weight)
+        disrupted = order_aware_sequence_similarity(anchor, corrupted, transition_weight=transition_weight)
+        gaps[trial] = (same - disrupted).squeeze()
+    return float(gaps.mean())
+
+
+def _apply_corruption(tokens: "torch.Tensor", corruption: str) -> "torch.Tensor":
+    """Apply one `negative_sampling`-style corruption to a `[1, K, dim]` sequence."""
+
+    sequence_length = tokens.shape[-2]
+    if corruption == "adjacent_swap":
+        if sequence_length < 2:
+            raise ValueError("adjacent_swap requires at least 2 tokens")
+        index = sequence_length // 2
+        partner = index + 1 if index + 1 < sequence_length else index - 1
+        corrupted = tokens.clone()
+        corrupted[:, index], corrupted[:, partner] = (
+            corrupted[:, partner].clone(),
+            corrupted[:, index].clone(),
+        )
+        return corrupted
+    if corruption == "rotation":
+        return tokens.roll(shifts=-1, dims=-2)
+    if corruption == "reverse":
+        return torch.flip(tokens, dims=[-2])
+    raise ValueError(f"unknown corruption {corruption!r}; expected adjacent_swap, rotation, or reverse")
+
+
 def content_set_alignment_loss(
     predicted_tokens: "torch.Tensor",
     target_tokens: "torch.Tensor",
@@ -306,8 +390,14 @@ def content_set_alignment_loss(
     Use this on content-only/position-stripped token views when order supervision
     is handled by the preference loss. That avoids asking the same embedding
     subspace to be both permutation-sensitive and permutation-invariant. A
-    clone, detach, or mean-centered copy of the ordered stream is not a valid
-    content view.
+    clone, detach, rescale, or per-feature affine copy of the ordered stream
+    (mean-centering included) is not a valid content view; see
+    `_reject_ordered_view_leakage`. This check is a runtime lint, not a proof:
+    it can only catch views that are numerically explainable as an affine
+    function of the ordered stream. It cannot verify that a distinct, non-affine
+    (e.g. learned) view has actually discarded positional information -- that
+    remains an architecture-level claim to validate by ablation (see
+    `docs/HANDOFF.md`).
     """
 
     return _per_sample_set_alignment_loss(
@@ -375,22 +465,40 @@ def maximum_mean_discrepancy(
     *,
     bandwidth: float | None = None,
 ) -> "torch.Tensor":
-    """Per-sample RBF-kernel MMD, averaged over the batch."""
+    """Per-sample RBF-kernel MMD, averaged over the batch.
+
+    The bandwidth (when not fixed) is still resolved with one small
+    `no_grad` Python-side call per sample -- `_sample_bandwidth` needs a
+    per-sample median over a ragged number of strictly-positive pairwise
+    distances, which does not vectorize cleanly across a batch. The kernel
+    matrices that actually carry gradients are computed with a single batched
+    `torch.cdist` call instead of a per-sample loop.
+    """
 
     if predicted_tokens.dim() != 3 or target_tokens.dim() != 3:
         raise ValueError("MMD expects [batch, tokens, dim] tensors")
     if predicted_tokens.shape[0] != target_tokens.shape[0]:
         raise ValueError("predicted and target batches must have the same size")
 
-    losses = []
-    for predicted, target in zip(predicted_tokens, target_tokens):
-        sample_bandwidth = _sample_bandwidth(predicted, target, bandwidth)
-        gamma = 1.0 / (2.0 * max(sample_bandwidth, 1e-6))
-        xx = _rbf_kernel(predicted, predicted, gamma)
-        yy = _rbf_kernel(target, target, gamma)
-        xy = _rbf_kernel(predicted, target, gamma)
-        losses.append(xx.mean() + yy.mean() - 2.0 * xy.mean())
-    return torch.stack(losses).mean()
+    batch = predicted_tokens.shape[0]
+    if bandwidth is not None:
+        gamma_value = 1.0 / (2.0 * max(float(bandwidth), 1e-6))
+        gammas = predicted_tokens.new_full((batch,), gamma_value)
+    else:
+        with torch.no_grad():
+            gammas = predicted_tokens.new_tensor(
+                [
+                    1.0 / (2.0 * max(_sample_bandwidth(predicted, target, None), 1e-6))
+                    for predicted, target in zip(predicted_tokens, target_tokens)
+                ]
+            )
+    gammas = gammas.view(batch, 1, 1)
+
+    xx = torch.exp(-gammas * torch.cdist(predicted_tokens, predicted_tokens, p=2).pow(2))
+    yy = torch.exp(-gammas * torch.cdist(target_tokens, target_tokens, p=2).pow(2))
+    xy = torch.exp(-gammas * torch.cdist(predicted_tokens, target_tokens, p=2).pow(2))
+    per_sample = xx.mean(dim=(1, 2)) + yy.mean(dim=(1, 2)) - 2.0 * xy.mean(dim=(1, 2))
+    return per_sample.mean()
 
 
 def rollout_holistic_alignment_loss(
@@ -492,13 +600,29 @@ def _resolve_content_set_tokens(
     return set_predicted_tokens, set_target_tokens
 
 
+_MIN_TOKENS_FOR_AFFINE_LEAKAGE_CHECK = 4
+
+
 def _reject_ordered_view_leakage(
     *,
     ordered_tokens: "torch.Tensor",
     set_tokens: "torch.Tensor",
     name: str,
 ) -> None:
-    """Reject common fake content views that preserve the ordered token stream."""
+    """Reject common fake content views that preserve the ordered token stream.
+
+    This is necessarily a heuristic, not a formal proof of permutation
+    invariance: it can only catch views that are numerically reconstructible
+    from the ordered stream through a per-sample, per-feature affine map
+    (identity, clone/detach, uniform rescaling, mean-centering, or any
+    combination `scale * ordered + offset` applied identically to every
+    token). All of those preserve full per-token identity -- and therefore
+    full order information -- because the transform is invertible per token.
+    A distinct tensor that fails this check is not thereby proven to be a
+    genuine content-only view; it has only cleared the cheapest, most common
+    accidental reuses (see `docs/HANDOFF.md` for why a static tensor pair can
+    never fully certify "this view forgot which position produced which row").
+    """
 
     if set_tokens is ordered_tokens:
         raise ValueError(
@@ -517,14 +641,49 @@ def _reject_ordered_view_leakage(
             "A clone, detach, or direct alias is not a content-only view."
         )
 
-    delta = view - ordered
-    per_sequence_offset = delta.mean(dim=-2, keepdim=True)
-    if torch.allclose(delta, per_sequence_offset, rtol=1e-5, atol=1e-6):
+    tokens = ordered.shape[-2]
+    if tokens < _MIN_TOKENS_FOR_AFFINE_LEAKAGE_CHECK:
+        # With too few tokens, a per-feature affine fit is trivially exact
+        # (2 points always lie on some line) regardless of whether `view` is
+        # genuinely unrelated to `ordered`, so the fit below would false-flag
+        # legitimate content views. Skip it; the identity/allclose check above
+        # still applies at any token count.
+        return
+
+    scale, offset = _fit_per_feature_affine(ordered, view)
+    reconstructed = ordered * scale + offset
+    if torch.allclose(view, reconstructed, rtol=1e-4, atol=1e-5):
         raise ValueError(
-            f"`{name}` only differs from the ordered stream by a per-sequence "
-            "offset. Mean-centering or bias-shifting preserves token order "
-            "geometry and is not a content-only view."
+            f"`{name}` is explainable as `scale * ordered + offset` (a "
+            "per-feature affine transform shared across all tokens, which "
+            "covers cloning, detaching, uniform rescaling, and mean-centering "
+            "as special cases). This kind of transform is invertible per "
+            "token, so it preserves full order information and is not a "
+            "content-only view."
         )
+
+
+def _fit_per_feature_affine(
+    ordered: "torch.Tensor",
+    view: "torch.Tensor",
+) -> tuple["torch.Tensor", "torch.Tensor"]:
+    """Least-squares per-sample, per-feature `view ~= scale * ordered + offset`.
+
+    `scale`/`offset` are fit independently per batch sample and per feature
+    channel, using the token axis as the regression's data points. This is
+    the affine map (if any) most favorable to triggering the leakage check
+    above, so failing to find a good fit is meaningful evidence `view` is not
+    a disguised affine copy of `ordered`.
+    """
+
+    ordered_mean = ordered.mean(dim=-2, keepdim=True)
+    view_mean = view.mean(dim=-2, keepdim=True)
+    ordered_centered = ordered - ordered_mean
+    view_centered = view - view_mean
+    denominator = (ordered_centered**2).sum(dim=-2, keepdim=True).clamp_min(1e-12)
+    scale = (ordered_centered * view_centered).sum(dim=-2, keepdim=True) / denominator
+    offset = view_mean - scale * ordered_mean
+    return scale, offset
 
 
 def _hierarchy_loss(
@@ -558,8 +717,3 @@ def _sample_bandwidth(
         if not positive.numel():
             return 1.0
         return float(positive.median().clamp_min(1e-6))
-
-
-def _rbf_kernel(x: "torch.Tensor", y: "torch.Tensor", gamma: float) -> "torch.Tensor":
-    distance = torch.cdist(x, y, p=2).pow(2)
-    return torch.exp(-gamma * distance)
