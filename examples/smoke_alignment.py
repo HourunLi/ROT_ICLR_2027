@@ -25,21 +25,29 @@ def main() -> None:
 
     target = torch.randn(batch, tokens, dim)
     predicted = target + 0.05 * torch.randn(batch, tokens, dim)
-    disrupted = torch.flip(target, dims=[1])
-    negative = disrupted[:, None, :, :].expand(batch, negatives, tokens, dim).contiguous()
+    adjacent_swap = target.clone()
+    adjacent_swap[:, 1], adjacent_swap[:, 2] = adjacent_swap[:, 2].clone(), adjacent_swap[:, 1].clone()
+    rotation = target.roll(shifts=-1, dims=1)
+    reverse = torch.flip(target, dims=[1])
+    negative = torch.stack([adjacent_swap, rotation, reverse], dim=1)
     self_forced = predicted + 0.1 * torch.randn(batch, tokens, dim)
 
     loss_fn = ROTAlignmentLoss(
         ROTAlignmentConfig(
+            set_alignment_weight=0.25,
             rollout_alignment_weight=0.2,
             rollout=RolloutAlignmentConfig(warmup_steps=0, ramp_steps=10),
         )
     )
+    content_target = target - target.mean(dim=1, keepdim=True)
+    content_predicted = predicted - predicted.mean(dim=1, keepdim=True)
     output = loss_fn(
         predicted,
         target,
         negative_tokens=negative,
         negative_ranks=torch.tensor([1.0, 2.0, 3.0]),
+        set_predicted_tokens=content_predicted,
+        set_target_tokens=content_target,
         rollout_tokens=self_forced,
         rollout_target_tokens=target,
         step=5,

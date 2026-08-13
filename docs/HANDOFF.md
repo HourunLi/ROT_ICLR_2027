@@ -22,10 +22,16 @@ Proposed additions:
 1. Logical order matters. Construct negative samples by changing the order of
    rendered reasoning images/steps. Use VideoComp-style hierarchical pairwise
    preference, not flat triplet: positive > mild negative > severe negative.
+   The implementation now treats missing `negative_ranks` as an error when
+   hierarchy training is enabled, rather than silently dropping the hierarchy
+   term.
 2. Point-to-point alignment may be too strict. Generate multiple latent tokens
    and align each sample's generated-token set with its own rendered visual
-   target-token set. This repo now defaults to Chamfer token coverage and keeps
-   per-sample MMD as an option.
+   target-token set. This repo implements Chamfer token coverage and per-sample
+   MMD, but the stage-1 set term is disabled by default and requires explicit
+   content-only/position-stripped views when enabled. Chamfer and MMD are both
+   permutation-invariant; feeding the ordered RoT stream directly would still
+   conflict with the order-sensitive preference objective.
 3. Autoregressive generation accumulates bias. The earlier TF-to-SF wording was
    misleading. The Self-Forcing paper replaces teacher-forced frame-wise
    matching with inference-like rollout plus holistic distributional objectives.
@@ -34,19 +40,21 @@ Proposed additions:
 
 ## Implemented Files
 
-- `rot_extensions/config.py`: dataclass configs for loss weights and
-  rollout-alignment schedule.
+- `rot_extensions/config.py`: dataclass configs for loss weights,
+  explicitness guards, and rollout-alignment schedule.
 - `rot_extensions/negative_sampling.py`: `RotSample`,
-  `make_order_negatives`, severity/rank metadata, and JSON mapping helpers.
+  `make_order_negatives`, severity/rank metadata, JSON mapping helpers, and
+  rank tensorization helpers for collators.
 - `rot_extensions/losses.py`: `ROTAlignmentLoss` with point alignment,
-  hierarchical preference loss, per-sample Chamfer/MMD, and rollout alignment.
+  hierarchical preference loss, explicit content-view Chamfer/MMD, and rollout
+  alignment.
 - `rot_extensions/self_forcing.py`: rollout scheduler plus diagnostic drift
   helper. `SelfForcing*` names remain only as compatibility aliases.
 - `scripts/prepare_order_negatives.py`: expands JSONL data with order
   negatives.
 - `configs/rot_alignment.yaml`: default experimental weights.
 - `examples/smoke_alignment.py`: tiny PyTorch usage example.
-- `tests/`: unit tests for non-PyTorch logic.
+- `tests/`: unit tests for sampling plus PyTorch loss/scheduler behavior.
 
 ## Paper And Code Survey
 
@@ -94,16 +102,15 @@ MoFlow-IMLE:
    vision encoder emits rendered target tokens, call:
 
 ```python
-from rot_extensions import ROTAlignmentConfig, ROTAlignmentLoss
+from rot_extensions import ROTAlignmentConfig, ROTAlignmentLoss, negative_rank_tensor
 
 loss_fn = ROTAlignmentLoss(ROTAlignmentConfig())
+negative_ranks = negative_rank_tensor(grouped_negative_samples, device=predicted_tokens.device)
 loss_out = loss_fn(
     predicted_tokens,
     positive_tokens,
     negative_tokens=negative_tokens,
     negative_ranks=negative_ranks,
-    set_predicted_tokens=content_predicted_tokens,
-    set_target_tokens=content_target_tokens,
     step=global_step,
 )
 loss = loss_out.total
@@ -119,10 +126,14 @@ python scripts/prepare_order_negatives.py \
 
 4. Ensure the collator groups each anchor with its positive and generated
    negatives. `negative_tokens` can be shaped `[batch, negatives, tokens, dim]`
-   and `negative_ranks` should be `[batch, negatives]`.
-5. Feed content-only or position-stripped token views into `set_predicted_tokens`
-   and `set_target_tokens`. Keep positional/order information for the preference
-   loss.
+   and `negative_ranks` should be `[batch, negatives]`. Use
+   `preference_ranks_from_negatives`, `batch_preference_ranks`, or
+   `negative_rank_tensor` after grouping negatives; do not rely on the loss to
+   infer ranks from tensor order.
+5. Leave `set_alignment_weight=0.0` until the model/trainer exposes a real
+   content-only or position-stripped view. Once it exists, feed that view into
+   `set_predicted_tokens` and `set_target_tokens`. Keep positional/order
+   information for the preference loss.
 6. In stage 2, only enable `rollout_alignment_weight` after the architecture has
    a real self-generated rollout. Pass `rollout_tokens` and a detached
    `rollout_target_tokens` distribution/sequence target. Avoid scheduled
@@ -133,18 +144,22 @@ python scripts/prepare_order_negatives.py \
 ## Near-Term TODOs
 
 - Add a collator that explicitly returns anchor/positive/negative groups after
-  RoT rendering and vision encoding.
+  RoT rendering and vision encoding, including `negative_rank_tensor(...)`.
 - Add a minimal trainer adapter for official RoT `scripts/train.py`.
 - Add action-word replacement and segment-mismatch negatives when the dataset
-  has structured step/action annotations.
+  has structured step/action annotations. Segment-mismatch negatives may be
+  variable-length; pad/mask support must be added before feeding them to the
+  current order-aware preference loss.
 - Decide whether the set-alignment view should be produced by a learned
   content projection, by dropping positional channels, or by a separate token
-  head.
+  head. Until then, keep stage-1 set alignment disabled.
 - Design a true Self-Forcing-inspired RoT stage only if full rollout sequences
   and holistic distributional supervision are available.
 - Run a small ablation:
   `RoT`, `RoT + hierarchical preference`, `RoT + preference + Chamfer`, and
   `RoT + preference + Chamfer + rollout`.
+- Sweep `preference_transition_weight`; higher values emphasize order
+  transitions and reduce overlap with the pointwise alignment term.
 - Evaluate both final answer accuracy and order-disruption accuracy.
 
 ## Design Rationale

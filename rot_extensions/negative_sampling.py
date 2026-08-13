@@ -178,12 +178,31 @@ def _spread_indices(num_positions: int, max_count: int) -> list[int]:
     if count == 1:
         return [num_positions // 2]
 
-    raw = [round(index * (num_positions - 1) / (count - 1)) for index in range(count)]
     indices: list[int] = []
-    for index in raw:
-        if index not in indices:
-            indices.append(index)
-    return indices
+    used: set[int] = set()
+    for raw_index in (
+        round(index * (num_positions - 1) / (count - 1)) for index in range(count)
+    ):
+        index = _nearest_unused_index(raw_index, used, num_positions)
+        used.add(index)
+        indices.append(index)
+    return sorted(indices)
+
+
+def _nearest_unused_index(index: int, used: set[int], num_positions: int) -> int:
+    """Find a deterministic unused swap index near an evenly spaced target."""
+
+    if index not in used:
+        return index
+
+    for offset in range(1, num_positions):
+        lower = index - offset
+        if lower >= 0 and lower not in used:
+            return lower
+        upper = index + offset
+        if upper < num_positions and upper not in used:
+            return upper
+    raise RuntimeError("no unused adjacent-swap index available")
 
 
 def batch_with_order_negatives(
@@ -198,6 +217,64 @@ def batch_with_order_negatives(
         output.append(sample)
         output.extend(make_order_negatives(sample, config))
     return output
+
+
+def preference_ranks_from_negatives(
+    negatives: Iterable[RotSample | Mapping[str, Any]],
+) -> tuple[float, ...]:
+    """Extract VideoComp-style severity ranks from one anchor's negatives.
+
+    Use this in the collator after grouping an anchor with its rendered negative
+    samples. Lower ranks mean milder corruptions and should stay more similar
+    than higher-ranked, more severe corruptions.
+    """
+
+    return tuple(_extract_preference_rank(item) for item in negatives)
+
+
+def batch_preference_ranks(
+    negative_groups: Iterable[Iterable[RotSample | Mapping[str, Any]]],
+) -> tuple[tuple[float, ...], ...]:
+    """Extract rank rows for a batch of anchor-grouped negatives."""
+
+    rows = tuple(preference_ranks_from_negatives(group) for group in negative_groups)
+    lengths = {len(row) for row in rows}
+    if len(lengths) > 1:
+        raise ValueError(
+            "all negative groups must have the same size before tensorization; "
+            f"got group sizes {sorted(lengths)}"
+        )
+    return rows
+
+
+def negative_rank_tensor(
+    negative_groups: Iterable[Iterable[RotSample | Mapping[str, Any]]],
+    *,
+    device: Any | None = None,
+) -> Any:
+    """Return a `[batch, negatives]` float tensor from grouped negative metadata."""
+
+    try:
+        import torch
+    except ModuleNotFoundError as exc:  # pragma: no cover - optional train dep.
+        raise ModuleNotFoundError("PyTorch is required to build rank tensors") from exc
+
+    return torch.as_tensor(batch_preference_ranks(negative_groups), dtype=torch.float32, device=device)
+
+
+def _extract_preference_rank(item: RotSample | Mapping[str, Any]) -> float:
+    metadata: Mapping[str, Any]
+    if isinstance(item, RotSample):
+        metadata = item.metadata or {}
+    elif isinstance(item.get("metadata"), Mapping):
+        metadata = item["metadata"]
+    else:
+        metadata = item
+
+    for key in ("preference_rank", "severity"):
+        if key in metadata:
+            return float(metadata[key])
+    raise ValueError("negative sample metadata must include `preference_rank` or `severity`")
 
 
 def _split_cot(cot: str) -> tuple[str, ...]:

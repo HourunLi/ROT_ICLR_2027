@@ -12,12 +12,15 @@ negative_sampling:
 loss:
   point_alignment_weight: 1.0
   preference_weight: 0.5
-  set_alignment_weight: 0.25
+  set_alignment_weight: 0.0
   rollout_alignment_weight: 0.0
   order_margin: 0.2
   hierarchy_margin: 0.1
+  preference_transition_weight: 0.5
   set_alignment_type: chamfer
   mmd_bandwidth: null
+  require_negative_ranks: true
+  require_set_content_views: true
 
 rollout:
   warmup_steps: 1000

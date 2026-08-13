@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Mapping, Sequence
 
 try:
     import torch
@@ -14,6 +15,7 @@ except ModuleNotFoundError:  # pragma: no cover - lets docs import without torch
     F = None
 
 from .config import ROTAlignmentConfig
+from .negative_sampling import negative_rank_tensor
 from .self_forcing import RolloutAlignmentScheduler
 
 _ModuleBase = nn.Module if torch is not None else object
@@ -89,6 +91,7 @@ class ROTAlignmentLoss(_ModuleBase):
         *,
         negative_tokens: "torch.Tensor | None" = None,
         negative_ranks: "torch.Tensor | None" = None,
+        negative_metadata: "Sequence[Sequence[Mapping[str, object]]] | None" = None,
         set_predicted_tokens: "torch.Tensor | None" = None,
         set_target_tokens: "torch.Tensor | None" = None,
         rollout_tokens: "torch.Tensor | None" = None,
@@ -104,6 +107,8 @@ class ROTAlignmentLoss(_ModuleBase):
             positive_tokens: [batch, tokens, dim]
             negative_tokens: [batch, negatives, tokens, dim] or [batch, tokens, dim]
             negative_ranks: [batch, negatives] or [negatives], lower is milder
+            negative_metadata: grouped negative sample metadata used to build
+                `negative_ranks` before tensorization
 
         `self_forced_tokens` and `teacher_forced_tokens` are accepted only as a
         compatibility alias for `rollout_tokens` and `rollout_target_tokens`.
@@ -114,21 +119,38 @@ class ROTAlignmentLoss(_ModuleBase):
 
         preference = zero
         if negative_tokens is not None:
+            resolved_negative_ranks = negative_ranks
+            if resolved_negative_ranks is None and negative_metadata is not None:
+                resolved_negative_ranks = negative_rank_tensor(
+                    negative_metadata,
+                    device=negative_tokens.device,
+                )
             preference = hierarchical_preference_loss(
                 predicted_tokens,
                 positive_tokens,
                 negative_tokens,
-                negative_ranks=negative_ranks,
+                negative_ranks=resolved_negative_ranks,
+                require_negative_ranks=self.config.require_negative_ranks,
                 order_margin=self.config.order_margin,
                 hierarchy_margin=self.config.hierarchy_margin,
+                transition_weight=self.config.preference_transition_weight,
             )
 
-        set_alignment = set_alignment_loss(
-            set_predicted_tokens if set_predicted_tokens is not None else predicted_tokens,
-            set_target_tokens if set_target_tokens is not None else positive_tokens,
-            loss_type=self.config.set_alignment_type,
-            bandwidth=self.config.mmd_bandwidth,
-        )
+        set_alignment = zero
+        if _alignment_term_enabled(self.config.set_alignment_weight, self.config.set_alignment_type):
+            set_predicted, set_target = _resolve_content_set_tokens(
+                predicted_tokens,
+                positive_tokens,
+                set_predicted_tokens,
+                set_target_tokens,
+                require_content_views=self.config.require_set_content_views,
+            )
+            set_alignment = content_set_alignment_loss(
+                set_predicted,
+                set_target,
+                loss_type=self.config.set_alignment_type,
+                bandwidth=self.config.mmd_bandwidth,
+            )
 
         if rollout_tokens is None and self_forced_tokens is not None:
             rollout_tokens = self_forced_tokens
@@ -137,16 +159,14 @@ class ROTAlignmentLoss(_ModuleBase):
 
         rollout_alignment = zero
         rollout_weight = self.scheduler.weight(step)
-        if rollout_tokens is not None and rollout_target_tokens is not None:
-            rollout_target = (
-                rollout_target_tokens.detach()
-                if self.config.rollout.detach_target
-                else rollout_target_tokens
-            )
-            rollout_alignment = set_alignment_loss(
+        if rollout_tokens is not None or rollout_target_tokens is not None:
+            if rollout_tokens is None or rollout_target_tokens is None:
+                raise ValueError("rollout alignment requires both rollout_tokens and rollout_target_tokens")
+            rollout_alignment = rollout_holistic_alignment_loss(
                 rollout_tokens,
-                rollout_target,
+                rollout_target_tokens,
                 loss_type=self.config.rollout.loss_type,
+                detach_target=self.config.rollout.detach_target,
                 bandwidth=self.config.mmd_bandwidth,
             )
 
@@ -172,8 +192,10 @@ def hierarchical_preference_loss(
     negative_tokens: "torch.Tensor",
     *,
     negative_ranks: "torch.Tensor | None" = None,
+    require_negative_ranks: bool = True,
     order_margin: float = 0.2,
     hierarchy_margin: float = 0.1,
+    transition_weight: float = 0.5,
 ) -> "torch.Tensor":
     """VideoComp-style hierarchical pairwise preference loss.
 
@@ -188,11 +210,28 @@ def hierarchical_preference_loss(
         raise ValueError("`negative_tokens` must be rank 3 or 4")
 
     batch, negatives, tokens, dim = negative_tokens.shape
-    anchor = anchor_tokens[:, None, :, :].expand(batch, negatives, tokens, dim)
-    positive = positive_tokens[:, None, :, :].expand(batch, negatives, tokens, dim)
+    if anchor_tokens.shape != (batch, tokens, dim):
+        raise ValueError(
+            "`anchor_tokens` must match the negative token sequence shape, "
+            f"got {tuple(anchor_tokens.shape)} and negatives {tuple(negative_tokens.shape)}"
+        )
+    if positive_tokens.shape != (batch, tokens, dim):
+        raise ValueError(
+            "`positive_tokens` must match the negative token sequence shape, "
+            f"got {tuple(positive_tokens.shape)} and negatives {tuple(negative_tokens.shape)}"
+        )
 
-    sim_pos = order_aware_sequence_similarity(anchor, positive)
-    sim_neg = order_aware_sequence_similarity(anchor, negative_tokens)
+    sim_pos = order_aware_sequence_similarity(
+        anchor_tokens,
+        positive_tokens,
+        transition_weight=transition_weight,
+    )[:, None]
+    anchor = anchor_tokens[:, None, :, :].expand(batch, negatives, tokens, dim)
+    sim_neg = order_aware_sequence_similarity(
+        anchor,
+        negative_tokens,
+        transition_weight=transition_weight,
+    )
     positive_vs_negative = F.relu(order_margin + sim_neg - sim_pos).mean()
 
     ranks = _prepare_negative_ranks(
@@ -200,6 +239,7 @@ def hierarchical_preference_loss(
         batch=batch,
         negatives=negatives,
         device=negative_tokens.device,
+        require_negative_ranks=require_negative_ranks and hierarchy_margin > 0.0,
     )
     hierarchy = _hierarchy_loss(sim_neg, ranks, margin=hierarchy_margin)
     return positive_vs_negative + hierarchy
@@ -218,8 +258,10 @@ def triplet_order_loss(
         anchor_tokens,
         positive_tokens,
         negative_tokens,
+        require_negative_ranks=False,
         order_margin=margin,
         hierarchy_margin=0.0,
+        transition_weight=0.5,
     )
 
 
@@ -234,7 +276,9 @@ def order_aware_sequence_similarity(
     if left_tokens.shape != right_tokens.shape:
         raise ValueError(
             "`left_tokens` and `right_tokens` must have the same shape, "
-            f"got {tuple(left_tokens.shape)} and {tuple(right_tokens.shape)}"
+            f"got {tuple(left_tokens.shape)} and {tuple(right_tokens.shape)}. "
+            "Pad/mask variable-length segment negatives before using the "
+            "order-aware preference loss."
         )
 
     left = F.normalize(left_tokens, dim=-1)
@@ -250,20 +294,35 @@ def order_aware_sequence_similarity(
     return (1.0 - transition_weight) * aligned + transition_weight * transition
 
 
-def set_alignment_loss(
+def content_set_alignment_loss(
     predicted_tokens: "torch.Tensor",
     target_tokens: "torch.Tensor",
     *,
     loss_type: str = "chamfer",
     bandwidth: float | None = None,
 ) -> "torch.Tensor":
-    """Per-sample set alignment.
+    """Per-sample content-view set alignment.
 
     Use this on content-only/position-stripped token views when order supervision
     is handled by the preference loss. That avoids asking the same embedding
     subspace to be both permutation-sensitive and permutation-invariant.
     """
 
+    return _per_sample_set_alignment_loss(
+        predicted_tokens,
+        target_tokens,
+        loss_type=loss_type,
+        bandwidth=bandwidth,
+    )
+
+
+def _per_sample_set_alignment_loss(
+    predicted_tokens: "torch.Tensor",
+    target_tokens: "torch.Tensor",
+    *,
+    loss_type: str,
+    bandwidth: float | None,
+) -> "torch.Tensor":
     if predicted_tokens.dim() != 3 or target_tokens.dim() != 3:
         raise ValueError("set alignment expects [batch, tokens, dim] tensors")
     if predicted_tokens.shape[0] != target_tokens.shape[0]:
@@ -277,6 +336,23 @@ def set_alignment_loss(
     if normalized_type in {"none", "off", "disabled"}:
         return predicted_tokens.new_tensor(0.0)
     raise ValueError(f"unknown set alignment loss type: {loss_type}")
+
+
+def set_alignment_loss(
+    predicted_tokens: "torch.Tensor",
+    target_tokens: "torch.Tensor",
+    *,
+    loss_type: str = "chamfer",
+    bandwidth: float | None = None,
+) -> "torch.Tensor":
+    """Backward-compatible alias for content-view set alignment."""
+
+    return content_set_alignment_loss(
+        predicted_tokens,
+        target_tokens,
+        loss_type=loss_type,
+        bandwidth=bandwidth,
+    )
 
 
 def chamfer_token_distance(
@@ -331,7 +407,12 @@ def rollout_holistic_alignment_loss(
     """
 
     target = target_tokens.detach() if detach_target else target_tokens
-    return set_alignment_loss(rollout_tokens, target, loss_type=loss_type, bandwidth=bandwidth)
+    return _per_sample_set_alignment_loss(
+        rollout_tokens,
+        target,
+        loss_type=loss_type,
+        bandwidth=bandwidth,
+    )
 
 
 def _prepare_negative_ranks(
@@ -340,8 +421,16 @@ def _prepare_negative_ranks(
     batch: int,
     negatives: int,
     device: "torch.device",
+    require_negative_ranks: bool,
 ) -> "torch.Tensor":
     if ranks is None:
+        if require_negative_ranks and negatives > 1:
+            raise ValueError(
+                "`negative_ranks` are required when hierarchical preference is enabled. "
+                "Pass rank metadata from `preference_ranks_from_negatives`, "
+                "`negative_rank_tensor`, or set `require_negative_ranks=False` for "
+                "an explicit flat preference ablation."
+            )
         return torch.ones((batch, negatives), device=device)
 
     ranks = ranks.to(device=device, dtype=torch.float32)
@@ -354,7 +443,47 @@ def _prepare_negative_ranks(
             "`negative_ranks` must be shaped [negatives] or [batch, negatives], "
             f"got {tuple(ranks.shape)}"
         )
+    if require_negative_ranks and negatives > 1:
+        has_hierarchy = (ranks[:, :, None] < ranks[:, None, :]).any(dim=(1, 2))
+        if not bool(has_hierarchy.all()):
+            raise ValueError(
+                "`negative_ranks` must contain at least two severity levels per "
+                "batch row when hierarchical preference is enabled"
+            )
     return ranks
+
+
+def _alignment_term_enabled(weight: float, loss_type: str) -> bool:
+    return weight != 0.0 and loss_type.lower() not in {"none", "off", "disabled"}
+
+
+def _resolve_content_set_tokens(
+    predicted_tokens: "torch.Tensor",
+    positive_tokens: "torch.Tensor",
+    set_predicted_tokens: "torch.Tensor | None",
+    set_target_tokens: "torch.Tensor | None",
+    *,
+    require_content_views: bool,
+) -> tuple["torch.Tensor", "torch.Tensor"]:
+    missing_view = set_predicted_tokens is None or set_target_tokens is None
+    if missing_view:
+        if require_content_views:
+            raise ValueError(
+                "stage-1 set alignment is permutation-invariant and requires explicit "
+                "`set_predicted_tokens` and `set_target_tokens` content-only views. "
+                "Set `set_alignment_weight=0.0` to disable it, or set "
+                "`require_set_content_views=False` only for a deliberate ablation."
+            )
+        return predicted_tokens, positive_tokens
+
+    if require_content_views and (
+        set_predicted_tokens is predicted_tokens or set_target_tokens is positive_tokens
+    ):
+        raise ValueError(
+            "set-alignment content views must be distinct tensors from the ordered "
+            "token streams when `require_set_content_views=True`."
+        )
+    return set_predicted_tokens, set_target_tokens
 
 
 def _hierarchy_loss(

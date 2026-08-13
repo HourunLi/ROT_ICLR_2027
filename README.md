@@ -19,12 +19,16 @@ alignment loss can miss two important failure modes:
    visual tokens are shuffled, the content is similar but the reasoning is
    wrong. We add VideoComp-style temporal corruptions and a hierarchical
    pairwise preference loss: positives outrank all negatives, and milder
-   negatives outrank more severe negatives.
+   negatives outrank more severe negatives. The composite loss requires
+   `negative_ranks` for multi-negative hierarchy training, so missing rank
+   labels fail loudly instead of silently falling back to flat triplets.
 2. **Point-to-point overconstraint**: one token does not always correspond to
-   one rendered visual atom. We add per-sample set alignment, defaulting to
-   bidirectional Chamfer token coverage and retaining MMD as an option. Use this
-   on content-only or position-stripped token views so it does not fight the
-   order-sensitive preference term.
+   one rendered visual atom. We add per-sample set alignment, implemented as
+   bidirectional Chamfer token coverage with MMD as an option. This term is
+   disabled by default and requires explicit content-only or position-stripped
+   token views when enabled, because both Chamfer and MMD are permutation
+   invariant and should not supervise the ordered stream used by the preference
+   loss.
 3. **Accumulated autoregressive bias**: the current code does not claim to
    implement the Self-Forcing paper's DMD/SiD/GAN objective. Instead it exposes
    a rollout-level alignment hook that compares full self-generated token
@@ -35,10 +39,11 @@ alignment loss can miss two important failure modes:
 
 - `rot_extensions/negative_sampling.py`: creates order-disrupted negative CoT
   samples from RoT-style `question/cot/answer` JSONL while preserving
-  `corruption_family`, `severity`, and `preference_rank`.
+  `corruption_family`, `severity`, and `preference_rank`; includes helpers to
+  tensorize rank metadata for the loss.
 - `rot_extensions/losses.py`: composite loss with point alignment,
-  hierarchical order preference, per-sample Chamfer/MMD set alignment, and
-  rollout-level holistic alignment.
+  hierarchical order preference, explicit content-view Chamfer/MMD set
+  alignment, and rollout-level holistic alignment.
 - `rot_extensions/self_forcing.py`: rollout-alignment scheduler and diagnostic
   drift helpers. The legacy `SelfForcing*` names are compatibility aliases.
 - `scripts/prepare_order_negatives.py`: CLI to expand JSONL data with order
@@ -66,9 +71,14 @@ Use the loss from an existing trainer after the model has produced token
 embeddings:
 
 ```python
-from rot_extensions import ROTAlignmentConfig, ROTAlignmentLoss
+from rot_extensions import ROTAlignmentConfig, ROTAlignmentLoss, negative_rank_tensor
 
-loss_fn = ROTAlignmentLoss(ROTAlignmentConfig())
+loss_fn = ROTAlignmentLoss(
+    ROTAlignmentConfig(
+        set_alignment_weight=0.25,  # enable only with content-only views
+    )
+)
+negative_ranks = negative_rank_tensor(grouped_negative_samples, device=predicted_tokens.device)
 output = loss_fn(
     predicted_tokens,
     rendered_positive_tokens,
@@ -115,8 +125,8 @@ python -m pytest
 - MoFlow-IMLE: official code is available:
   [DSL-Lab/MoFlow](https://github.com/DSL-Lab/MoFlow). The direct domain is
   human trajectory forecasting, but the relevant transplant is nearest-neighbor
-  set coverage under the same context. This repo defaults to per-sample Chamfer
-  token coverage and keeps per-sample MMD as an alternative.
+  set coverage under the same context. This repo offers per-sample Chamfer token
+  coverage and per-sample MMD, gated behind explicit content-view inputs.
 
 ## Integration Notes
 
@@ -126,9 +136,13 @@ into:
 
 - `models/loss.py`: add `ROTAlignmentLoss` to the existing stable vision loss.
 - `scripts/train.py`: carry positive/negative rendered embeddings plus
-  `negative_ranks` in each batch and log `output.metrics()`.
-- stage 1: enable point + hierarchical preference + content-space set alignment
-  while the LLM is frozen.
+  `negative_ranks` in each batch and log `output.metrics()`. Use
+  `preference_ranks_from_negatives`, `batch_preference_ranks`, or
+  `negative_rank_tensor` to carry `preference_rank` metadata into the tensor
+  loss.
+- stage 1: enable point + hierarchical preference while the LLM is frozen. Add
+  content-space set alignment only after the trainer exposes a content-only or
+  position-stripped token view.
 - stage 2: use the rollout hook only after deciding how RoT should produce
   full self-generated token sequences; do not treat it as teacher-forcing
   scheduled sampling.

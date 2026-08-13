@@ -1,13 +1,24 @@
 """Research extensions for Render-of-Thought alignment."""
 
 from .config import ROTAlignmentConfig, RolloutAlignmentConfig, SelfForcingConfig
-from .losses import ROTAlignmentLoss, ROTAlignmentLossOutput
-from .negative_sampling import NegativeSampleConfig, RotSample, make_order_negatives
+from .losses import (
+    ROTAlignmentLoss,
+    ROTAlignmentLossOutput,
+    content_set_alignment_loss,
+    rollout_holistic_alignment_loss,
+)
+from .negative_sampling import (
+    NegativeSampleConfig,
+    RotSample,
+    batch_preference_ranks,
+    make_order_negatives,
+    negative_rank_tensor,
+    preference_ranks_from_negatives,
+)
 from .self_forcing import (
     RolloutAlignmentScheduler,
     SelfForcingScheduler,
     binary_token_drift,
-    compute_token_distance_weights,
 )
 
 __all__ = [
@@ -20,7 +31,11 @@ __all__ = [
     "RotSample",
     "SelfForcingConfig",
     "SelfForcingScheduler",
+    "batch_preference_ranks",
     "binary_token_drift",
-    "compute_token_distance_weights",
+    "content_set_alignment_loss",
     "make_order_negatives",
+    "negative_rank_tensor",
+    "preference_ranks_from_negatives",
+    "rollout_holistic_alignment_loss",
 ]
