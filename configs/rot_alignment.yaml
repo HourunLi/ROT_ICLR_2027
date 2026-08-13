@@ -1,0 +1,25 @@
+# RoT alignment extension config.
+# This file is intentionally small so it can be copied into the official RoT
+# train config and wired into models/loss.py or scripts/train.py.
+
+negative_sampling:
+  include_reverse: true
+  include_adjacent_swap: true
+  include_rotation: true
+  max_negatives_per_sample: 3
+
+loss:
+  point_alignment_weight: 1.0
+  triplet_weight: 0.5
+  mmd_weight: 0.25
+  self_forcing_weight: 0.2
+  triplet_margin: 0.2
+  mmd_bandwidth: null
+
+self_forcing:
+  warmup_steps: 1000
+  ramp_steps: 8000
+  start_weight: 0.0
+  end_weight: 1.0
+  distance_temperature: 0.25
+  max_distance_weight: 2.0
