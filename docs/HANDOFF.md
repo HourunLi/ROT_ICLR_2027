@@ -20,27 +20,28 @@ Visual Latent Reasoning**.
 Proposed additions:
 
 1. Logical order matters. Construct negative samples by changing the order of
-   rendered reasoning images/steps. Use metric learning, especially triplet
-   loss, inspired by VideoComp temporal/compositional alignment.
+   rendered reasoning images/steps. Use VideoComp-style hierarchical pairwise
+   preference, not flat triplet: positive > mild negative > severe negative.
 2. Point-to-point alignment may be too strict. Generate multiple latent tokens
-   and align the overall generated-token distribution with the rendered visual
-   target-token distribution. This repo starts with MMD as the set-level
-   alignment loss.
-3. Autoregressive generation accumulates bias. Start with teacher forcing and
-   gradually transition to self forcing. Weight correction loss by the distance
-   between generated tokens and ground-truth/teacher-forced tokens; raise the
-   global self-forcing weight over training.
+   and align each sample's generated-token set with its own rendered visual
+   target-token set. This repo now defaults to Chamfer token coverage and keeps
+   per-sample MMD as an option.
+3. Autoregressive generation accumulates bias. The earlier TF-to-SF wording was
+   misleading. The Self-Forcing paper replaces teacher-forced frame-wise
+   matching with inference-like rollout plus holistic distributional objectives.
+   This repo therefore exposes only a rollout-level alignment hook; it does not
+   implement the paper's DMD/SiD/GAN losses.
 
 ## Implemented Files
 
 - `rot_extensions/config.py`: dataclass configs for loss weights and
-  self-forcing schedule.
+  rollout-alignment schedule.
 - `rot_extensions/negative_sampling.py`: `RotSample`,
-  `make_order_negatives`, and JSON mapping helpers.
+  `make_order_negatives`, severity/rank metadata, and JSON mapping helpers.
 - `rot_extensions/losses.py`: `ROTAlignmentLoss` with point alignment,
-  triplet order loss, MMD, and self-forcing correction.
-- `rot_extensions/self_forcing.py`: curriculum scheduler and token distance
-  weighting.
+  hierarchical preference loss, per-sample Chamfer/MMD, and rollout alignment.
+- `rot_extensions/self_forcing.py`: rollout scheduler plus diagnostic drift
+  helper. `SelfForcing*` names remain only as compatibility aliases.
 - `scripts/prepare_order_negatives.py`: expands JSONL data with order
   negatives.
 - `configs/rot_alignment.yaml`: default experimental weights.
@@ -64,24 +65,27 @@ VideoComp:
 - Repo is benchmark/data oriented, not a full model-training framework.
 - Best use: negative categories and evaluation: temporal reordering, action
   replacement, segment mismatch. This project currently implements order
-  negatives only; action/segment negatives are a natural next extension if
-  step labels or video spans exist.
+  negatives only and stores severity ranks; action/segment negatives are a
+  natural next extension if step labels or video spans exist.
 
 Self-Forcing:
 
 - PDF points to `https://self-forcing.github.io/`.
 - Official repo checked: `https://github.com/guandeh17/Self-Forcing`.
 - Best use: training principle, not direct code copy: simulate inference-time
-  autoregressive rollout during training, then blend it into the loss with a
-  schedule.
+  autoregressive rollout during training and apply holistic distributional
+  losses. Do not reintroduce index-wise teacher-forcing correction and call it
+  Self-Forcing.
 
 MoFlow-IMLE:
 
 - PDF points to `https://moflow-imle.github.io/`.
 - Official repo checked: `https://github.com/DSL-Lab/MoFlow`.
-- Best use: distribution/multi-sample alignment idea. Direct code targets
-  trajectory forecasting; for RoT, MMD over generated visual-reasoning token
-  sets is a cleaner transplant than importing trajectory modules.
+- Best use: nearest-neighbor set coverage under a fixed context. Direct code
+  targets trajectory forecasting; for RoT, per-sample Chamfer over
+  visual-reasoning token sets is a cleaner transplant than importing trajectory
+  modules. Per-sample MMD remains available, but batch-pooled MMD should not be
+  used.
 
 ## How To Wire Into Official RoT
 
@@ -97,6 +101,9 @@ loss_out = loss_fn(
     predicted_tokens,
     positive_tokens,
     negative_tokens=negative_tokens,
+    negative_ranks=negative_ranks,
+    set_predicted_tokens=content_predicted_tokens,
+    set_target_tokens=content_target_tokens,
     step=global_step,
 )
 loss = loss_out.total
@@ -111,12 +118,17 @@ python scripts/prepare_order_negatives.py \
 ```
 
 4. Ensure the collator groups each anchor with its positive and generated
-   negatives. `negative_tokens` can be shaped `[batch, negatives, tokens, dim]`.
-5. In stage 2, run a short self-generated rollout. Pass the rollout hidden
-   tokens as `self_forced_tokens` and the teacher-forced hidden tokens as
-   `teacher_forced_tokens`. Set `self_forcing_weight > 0`.
-6. Log `loss_out.metrics()` to watch the balance of point, triplet, MMD, and
-   self-forcing terms.
+   negatives. `negative_tokens` can be shaped `[batch, negatives, tokens, dim]`
+   and `negative_ranks` should be `[batch, negatives]`.
+5. Feed content-only or position-stripped token views into `set_predicted_tokens`
+   and `set_target_tokens`. Keep positional/order information for the preference
+   loss.
+6. In stage 2, only enable `rollout_alignment_weight` after the architecture has
+   a real self-generated rollout. Pass `rollout_tokens` and a detached
+   `rollout_target_tokens` distribution/sequence target. Avoid scheduled
+   sampling-style index-wise correction.
+7. Log `loss_out.metrics()` to watch the balance of point, preference,
+   set-alignment, and rollout terms.
 
 ## Near-Term TODOs
 
@@ -125,9 +137,14 @@ python scripts/prepare_order_negatives.py \
 - Add a minimal trainer adapter for official RoT `scripts/train.py`.
 - Add action-word replacement and segment-mismatch negatives when the dataset
   has structured step/action annotations.
+- Decide whether the set-alignment view should be produced by a learned
+  content projection, by dropping positional channels, or by a separate token
+  head.
+- Design a true Self-Forcing-inspired RoT stage only if full rollout sequences
+  and holistic distributional supervision are available.
 - Run a small ablation:
-  `RoT`, `RoT + triplet`, `RoT + triplet + MMD`, and full
-  `RoT + triplet + MMD + self-forcing`.
+  `RoT`, `RoT + hierarchical preference`, `RoT + preference + Chamfer`, and
+  `RoT + preference + Chamfer + rollout`.
 - Evaluate both final answer accuracy and order-disruption accuracy.
 
 ## Design Rationale
@@ -137,6 +154,7 @@ the current RoT Qwen3-VL/DeepSeek-OCR setup, but it can also survive a later
 backbone swap. The only hard contract is:
 
 - positives and negatives are rendered/encoded into token tensors;
+- negative severity survives tensorization as `negative_ranks`;
 - generated reasoning tokens are shaped `[batch, tokens, dim]`;
 - negatives are either `[batch, tokens, dim]` or
   `[batch, negatives, tokens, dim]`.

@@ -24,6 +24,7 @@ def main() -> None:
     parser.add_argument("--input", required=True, type=Path, help="Input JSONL file.")
     parser.add_argument("--output", required=True, type=Path, help="Output JSONL file.")
     parser.add_argument("--max-negatives", default=3, type=int)
+    parser.add_argument("--max-adjacent-swaps", default=3, type=int)
     parser.add_argument("--no-reverse", action="store_true")
     parser.add_argument("--no-adjacent-swap", action="store_true")
     parser.add_argument("--no-rotation", action="store_true")
@@ -34,6 +35,7 @@ def main() -> None:
         include_adjacent_swap=not args.no_adjacent_swap,
         include_rotation=not args.no_rotation,
         max_negatives_per_sample=args.max_negatives,
+        max_adjacent_swaps_per_sample=args.max_adjacent_swaps,
     )
 
     args.output.parent.mkdir(parents=True, exist_ok=True)

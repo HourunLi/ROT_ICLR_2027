@@ -1,4 +1,4 @@
-"""Tiny smoke example for the RoT alignment loss.
+"""Tiny smoke example for the corrected RoT alignment loss.
 
 Run this after installing PyTorch:
 
@@ -7,9 +7,16 @@ Run this after installing PyTorch:
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
 import torch
 
-from rot_extensions import ROTAlignmentConfig, ROTAlignmentLoss, SelfForcingConfig
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from rot_extensions import ROTAlignmentConfig, ROTAlignmentLoss, RolloutAlignmentConfig
 
 
 def main() -> None:
@@ -24,16 +31,17 @@ def main() -> None:
 
     loss_fn = ROTAlignmentLoss(
         ROTAlignmentConfig(
-            self_forcing_weight=0.2,
-            self_forcing=SelfForcingConfig(warmup_steps=0, ramp_steps=10),
+            rollout_alignment_weight=0.2,
+            rollout=RolloutAlignmentConfig(warmup_steps=0, ramp_steps=10),
         )
     )
     output = loss_fn(
         predicted,
         target,
         negative_tokens=negative,
-        self_forced_tokens=self_forced,
-        teacher_forced_tokens=target,
+        negative_ranks=torch.tensor([1.0, 2.0, 3.0]),
+        rollout_tokens=self_forced,
+        rollout_target_tokens=target,
         step=5,
     )
     for key, value in output.metrics().items():

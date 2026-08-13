@@ -14,7 +14,7 @@ except ModuleNotFoundError:  # pragma: no cover - lets docs import without torch
     F = None
 
 from .config import ROTAlignmentConfig
-from .self_forcing import SelfForcingScheduler, compute_token_distance_weights
+from .self_forcing import RolloutAlignmentScheduler
 
 _ModuleBase = nn.Module if torch is not None else object
 
@@ -25,10 +25,34 @@ class ROTAlignmentLossOutput:
 
     total: "torch.Tensor"
     point_alignment: "torch.Tensor"
-    triplet: "torch.Tensor"
-    mmd: "torch.Tensor"
-    self_forcing: "torch.Tensor"
-    self_forcing_global_weight: float
+    preference: "torch.Tensor"
+    set_alignment: "torch.Tensor"
+    rollout_alignment: "torch.Tensor"
+    rollout_global_weight: float
+
+    @property
+    def triplet(self) -> "torch.Tensor":
+        """Backward-compatible name for the preference term."""
+
+        return self.preference
+
+    @property
+    def mmd(self) -> "torch.Tensor":
+        """Backward-compatible name for the set-alignment term."""
+
+        return self.set_alignment
+
+    @property
+    def self_forcing(self) -> "torch.Tensor":
+        """Backward-compatible name for rollout alignment."""
+
+        return self.rollout_alignment
+
+    @property
+    def self_forcing_global_weight(self) -> float:
+        """Backward-compatible name for rollout curriculum weight."""
+
+        return self.rollout_global_weight
 
     def metrics(self) -> dict[str, float]:
         """Return detached scalar metrics."""
@@ -36,19 +60,19 @@ class ROTAlignmentLossOutput:
         return {
             "loss/total": float(self.total.detach().cpu()),
             "loss/point_alignment": float(self.point_alignment.detach().cpu()),
-            "loss/triplet": float(self.triplet.detach().cpu()),
-            "loss/mmd": float(self.mmd.detach().cpu()),
-            "loss/self_forcing": float(self.self_forcing.detach().cpu()),
-            "loss/self_forcing_global_weight": self.self_forcing_global_weight,
+            "loss/preference": float(self.preference.detach().cpu()),
+            "loss/set_alignment": float(self.set_alignment.detach().cpu()),
+            "loss/rollout_alignment": float(self.rollout_alignment.detach().cpu()),
+            "loss/rollout_global_weight": self.rollout_global_weight,
         }
 
 
 class ROTAlignmentLoss(_ModuleBase):
-    """Composite objective for the proposed RoT extension.
+    """Composite objective for the corrected RoT extension.
 
-    Inputs are already-embedded tokens, so this class is agnostic to whether the
-    upstream model is official RoT, Qwen-VL, a small smoke-test encoder, or a
-    future video-rendering backbone.
+    This class keeps the objective tensor-level and model-agnostic. It does not
+    implement the Self-Forcing paper's DMD/SiD/GAN objective; the rollout term
+    is a holistic sequence/set alignment hook for future RoT rollouts.
     """
 
     def __init__(self, config: ROTAlignmentConfig | None = None) -> None:
@@ -56,7 +80,7 @@ class ROTAlignmentLoss(_ModuleBase):
             raise ModuleNotFoundError("PyTorch is required for ROTAlignmentLoss")
         super().__init__()
         self.config = config or ROTAlignmentConfig()
-        self.scheduler = SelfForcingScheduler(self.config.self_forcing)
+        self.scheduler = RolloutAlignmentScheduler(self.config.rollout)
 
     def forward(
         self,
@@ -64,6 +88,11 @@ class ROTAlignmentLoss(_ModuleBase):
         positive_tokens: "torch.Tensor",
         *,
         negative_tokens: "torch.Tensor | None" = None,
+        negative_ranks: "torch.Tensor | None" = None,
+        set_predicted_tokens: "torch.Tensor | None" = None,
+        set_target_tokens: "torch.Tensor | None" = None,
+        rollout_tokens: "torch.Tensor | None" = None,
+        rollout_target_tokens: "torch.Tensor | None" = None,
         self_forced_tokens: "torch.Tensor | None" = None,
         teacher_forced_tokens: "torch.Tensor | None" = None,
         step: int = 0,
@@ -74,50 +103,106 @@ class ROTAlignmentLoss(_ModuleBase):
             predicted_tokens: [batch, tokens, dim]
             positive_tokens: [batch, tokens, dim]
             negative_tokens: [batch, negatives, tokens, dim] or [batch, tokens, dim]
+            negative_ranks: [batch, negatives] or [negatives], lower is milder
+
+        `self_forced_tokens` and `teacher_forced_tokens` are accepted only as a
+        compatibility alias for `rollout_tokens` and `rollout_target_tokens`.
         """
 
         zero = predicted_tokens.new_tensor(0.0)
         point = F.smooth_l1_loss(predicted_tokens, positive_tokens)
 
-        triplet = zero
+        preference = zero
         if negative_tokens is not None:
-            triplet = triplet_order_loss(
+            preference = hierarchical_preference_loss(
                 predicted_tokens,
                 positive_tokens,
                 negative_tokens,
-                margin=self.config.triplet_margin,
+                negative_ranks=negative_ranks,
+                order_margin=self.config.order_margin,
+                hierarchy_margin=self.config.hierarchy_margin,
             )
 
-        mmd = maximum_mean_discrepancy(
-            predicted_tokens,
-            positive_tokens,
+        set_alignment = set_alignment_loss(
+            set_predicted_tokens if set_predicted_tokens is not None else predicted_tokens,
+            set_target_tokens if set_target_tokens is not None else positive_tokens,
+            loss_type=self.config.set_alignment_type,
             bandwidth=self.config.mmd_bandwidth,
         )
 
-        sf_loss = zero
-        sf_weight = self.scheduler.weight(step)
-        if self_forced_tokens is not None and teacher_forced_tokens is not None:
-            sf_loss = weighted_self_forcing_loss(
-                self_forced_tokens,
-                teacher_forced_tokens,
-                temperature=self.config.self_forcing.distance_temperature,
-                max_weight=self.config.self_forcing.max_distance_weight,
+        if rollout_tokens is None and self_forced_tokens is not None:
+            rollout_tokens = self_forced_tokens
+        if rollout_target_tokens is None and teacher_forced_tokens is not None:
+            rollout_target_tokens = teacher_forced_tokens
+
+        rollout_alignment = zero
+        rollout_weight = self.scheduler.weight(step)
+        if rollout_tokens is not None and rollout_target_tokens is not None:
+            rollout_target = (
+                rollout_target_tokens.detach()
+                if self.config.rollout.detach_target
+                else rollout_target_tokens
+            )
+            rollout_alignment = set_alignment_loss(
+                rollout_tokens,
+                rollout_target,
+                loss_type=self.config.rollout.loss_type,
+                bandwidth=self.config.mmd_bandwidth,
             )
 
         total = (
             self.config.point_alignment_weight * point
-            + self.config.triplet_weight * triplet
-            + self.config.mmd_weight * mmd
-            + self.config.self_forcing_weight * sf_weight * sf_loss
+            + self.config.preference_weight * preference
+            + self.config.set_alignment_weight * set_alignment
+            + self.config.rollout_alignment_weight * rollout_weight * rollout_alignment
         )
         return ROTAlignmentLossOutput(
             total=total,
             point_alignment=point,
-            triplet=triplet,
-            mmd=mmd,
-            self_forcing=sf_loss,
-            self_forcing_global_weight=sf_weight,
+            preference=preference,
+            set_alignment=set_alignment,
+            rollout_alignment=rollout_alignment,
+            rollout_global_weight=rollout_weight,
         )
+
+
+def hierarchical_preference_loss(
+    anchor_tokens: "torch.Tensor",
+    positive_tokens: "torch.Tensor",
+    negative_tokens: "torch.Tensor",
+    *,
+    negative_ranks: "torch.Tensor | None" = None,
+    order_margin: float = 0.2,
+    hierarchy_margin: float = 0.1,
+) -> "torch.Tensor":
+    """VideoComp-style hierarchical pairwise preference loss.
+
+    The first term prefers the positive sequence over every negative. The second
+    term preserves negative severity ordering, e.g. adjacent swap should remain
+    closer than rotation, which should remain closer than full reverse.
+    """
+
+    if negative_tokens.dim() == 3:
+        negative_tokens = negative_tokens[:, None, :, :]
+    if negative_tokens.dim() != 4:
+        raise ValueError("`negative_tokens` must be rank 3 or 4")
+
+    batch, negatives, tokens, dim = negative_tokens.shape
+    anchor = anchor_tokens[:, None, :, :].expand(batch, negatives, tokens, dim)
+    positive = positive_tokens[:, None, :, :].expand(batch, negatives, tokens, dim)
+
+    sim_pos = order_aware_sequence_similarity(anchor, positive)
+    sim_neg = order_aware_sequence_similarity(anchor, negative_tokens)
+    positive_vs_negative = F.relu(order_margin + sim_neg - sim_pos).mean()
+
+    ranks = _prepare_negative_ranks(
+        negative_ranks,
+        batch=batch,
+        negatives=negatives,
+        device=negative_tokens.device,
+    )
+    hierarchy = _hierarchy_loss(sim_neg, ranks, margin=hierarchy_margin)
+    return positive_vs_negative + hierarchy
 
 
 def triplet_order_loss(
@@ -127,24 +212,83 @@ def triplet_order_loss(
     *,
     margin: float = 0.2,
 ) -> "torch.Tensor":
-    """VideoComp-inspired loss that ranks correct order above disrupted order."""
+    """Compatibility wrapper around hierarchical_preference_loss."""
 
-    anchor = _order_signature(anchor_tokens)
-    positive = _order_signature(positive_tokens)
+    return hierarchical_preference_loss(
+        anchor_tokens,
+        positive_tokens,
+        negative_tokens,
+        order_margin=margin,
+        hierarchy_margin=0.0,
+    )
 
-    if negative_tokens.dim() == 4:
-        batch, negatives, tokens, dim = negative_tokens.shape
-        negative = _order_signature(negative_tokens.reshape(batch * negatives, tokens, dim))
-        anchor = anchor[:, None, :].expand(batch, negatives, -1).reshape(batch * negatives, -1)
-        positive = positive[:, None, :].expand(batch, negatives, -1).reshape(batch * negatives, -1)
-    elif negative_tokens.dim() == 3:
-        negative = _order_signature(negative_tokens)
-    else:
-        raise ValueError("`negative_tokens` must be rank 3 or 4")
 
-    pos_distance = 1.0 - F.cosine_similarity(anchor, positive, dim=-1)
-    neg_distance = 1.0 - F.cosine_similarity(anchor, negative, dim=-1)
-    return F.relu(pos_distance - neg_distance + margin).mean()
+def order_aware_sequence_similarity(
+    left_tokens: "torch.Tensor",
+    right_tokens: "torch.Tensor",
+    *,
+    transition_weight: float = 0.5,
+) -> "torch.Tensor":
+    """Compare sequences with both aligned token and transition information."""
+
+    if left_tokens.shape != right_tokens.shape:
+        raise ValueError(
+            "`left_tokens` and `right_tokens` must have the same shape, "
+            f"got {tuple(left_tokens.shape)} and {tuple(right_tokens.shape)}"
+        )
+
+    left = F.normalize(left_tokens, dim=-1)
+    right = F.normalize(right_tokens, dim=-1)
+    aligned = (left * right).sum(dim=-1).mean(dim=-1)
+
+    if left_tokens.shape[-2] < 2:
+        return aligned
+
+    left_delta = F.normalize(left_tokens[..., 1:, :] - left_tokens[..., :-1, :], dim=-1)
+    right_delta = F.normalize(right_tokens[..., 1:, :] - right_tokens[..., :-1, :], dim=-1)
+    transition = (left_delta * right_delta).sum(dim=-1).mean(dim=-1)
+    return (1.0 - transition_weight) * aligned + transition_weight * transition
+
+
+def set_alignment_loss(
+    predicted_tokens: "torch.Tensor",
+    target_tokens: "torch.Tensor",
+    *,
+    loss_type: str = "chamfer",
+    bandwidth: float | None = None,
+) -> "torch.Tensor":
+    """Per-sample set alignment.
+
+    Use this on content-only/position-stripped token views when order supervision
+    is handled by the preference loss. That avoids asking the same embedding
+    subspace to be both permutation-sensitive and permutation-invariant.
+    """
+
+    if predicted_tokens.dim() != 3 or target_tokens.dim() != 3:
+        raise ValueError("set alignment expects [batch, tokens, dim] tensors")
+    if predicted_tokens.shape[0] != target_tokens.shape[0]:
+        raise ValueError("predicted and target batches must have the same size")
+
+    normalized_type = loss_type.lower()
+    if normalized_type == "chamfer":
+        return chamfer_token_distance(predicted_tokens, target_tokens)
+    if normalized_type == "mmd":
+        return maximum_mean_discrepancy(predicted_tokens, target_tokens, bandwidth=bandwidth)
+    if normalized_type in {"none", "off", "disabled"}:
+        return predicted_tokens.new_tensor(0.0)
+    raise ValueError(f"unknown set alignment loss type: {loss_type}")
+
+
+def chamfer_token_distance(
+    predicted_tokens: "torch.Tensor",
+    target_tokens: "torch.Tensor",
+) -> "torch.Tensor":
+    """Bidirectional nearest-neighbor token coverage, averaged per sample."""
+
+    distances = torch.cdist(predicted_tokens, target_tokens, p=2).pow(2)
+    pred_to_target = distances.min(dim=2).values.mean(dim=1)
+    target_to_pred = distances.min(dim=1).values.mean(dim=1)
+    return 0.5 * (pred_to_target + target_to_pred).mean()
 
 
 def maximum_mean_discrepancy(
@@ -153,72 +297,97 @@ def maximum_mean_discrepancy(
     *,
     bandwidth: float | None = None,
 ) -> "torch.Tensor":
-    """Set-level token distribution alignment with an RBF-kernel MMD."""
+    """Per-sample RBF-kernel MMD, averaged over the batch."""
 
-    predicted = _flatten_tokens(predicted_tokens)
-    target = _flatten_tokens(target_tokens)
+    if predicted_tokens.dim() != 3 or target_tokens.dim() != 3:
+        raise ValueError("MMD expects [batch, tokens, dim] tensors")
+    if predicted_tokens.shape[0] != target_tokens.shape[0]:
+        raise ValueError("predicted and target batches must have the same size")
 
-    if bandwidth is None:
-        with torch.no_grad():
-            joint = torch.cat([predicted, target], dim=0)
-            pairwise = torch.pdist(joint, p=2).pow(2)
-            positive = pairwise[pairwise > 0]
-            bandwidth = float(positive.median().clamp_min(1e-6)) if positive.numel() else 1.0
-
-    gamma = 1.0 / (2.0 * max(float(bandwidth), 1e-6))
-    xx = _rbf_kernel(predicted, predicted, gamma)
-    yy = _rbf_kernel(target, target, gamma)
-    xy = _rbf_kernel(predicted, target, gamma)
-    return xx.mean() + yy.mean() - 2.0 * xy.mean()
+    losses = []
+    for predicted, target in zip(predicted_tokens, target_tokens):
+        sample_bandwidth = _sample_bandwidth(predicted, target, bandwidth)
+        gamma = 1.0 / (2.0 * max(sample_bandwidth, 1e-6))
+        xx = _rbf_kernel(predicted, predicted, gamma)
+        yy = _rbf_kernel(target, target, gamma)
+        xy = _rbf_kernel(predicted, target, gamma)
+        losses.append(xx.mean() + yy.mean() - 2.0 * xy.mean())
+    return torch.stack(losses).mean()
 
 
-def weighted_self_forcing_loss(
-    self_forced_tokens: "torch.Tensor",
-    teacher_forced_tokens: "torch.Tensor",
+def rollout_holistic_alignment_loss(
+    rollout_tokens: "torch.Tensor",
+    target_tokens: "torch.Tensor",
     *,
-    temperature: float = 0.25,
-    max_weight: float = 2.0,
+    loss_type: str = "chamfer",
+    detach_target: bool = True,
+    bandwidth: float | None = None,
 ) -> "torch.Tensor":
-    """Token-level correction loss for accumulated autoregressive bias."""
+    """Holistic rollout alignment for self-generated reasoning tokens.
 
-    weights = compute_token_distance_weights(
-        self_forced_tokens.detach(),
-        teacher_forced_tokens.detach(),
-        temperature=temperature,
-        max_weight=max_weight,
-    )
-    token_loss = F.smooth_l1_loss(
-        self_forced_tokens,
-        teacher_forced_tokens,
-        reduction="none",
-    ).mean(dim=-1)
-    return (token_loss * weights).mean()
+    This is not the DMD/SiD/GAN objective from Self-Forcing. It is a safer RoT
+    hook that compares full rollout token sets/sequences without index-wise
+    distance reweighting against teacher-forced tokens.
+    """
+
+    target = target_tokens.detach() if detach_target else target_tokens
+    return set_alignment_loss(rollout_tokens, target, loss_type=loss_type, bandwidth=bandwidth)
 
 
-def _order_signature(tokens: "torch.Tensor") -> "torch.Tensor":
-    """Build a compact sequence representation that changes under reordering."""
+def _prepare_negative_ranks(
+    ranks: "torch.Tensor | None",
+    *,
+    batch: int,
+    negatives: int,
+    device: "torch.device",
+) -> "torch.Tensor":
+    if ranks is None:
+        return torch.ones((batch, negatives), device=device)
 
-    sequence_length = tokens.shape[-2]
-    positions = torch.linspace(
-        -1.0,
-        1.0,
-        sequence_length,
-        device=tokens.device,
-        dtype=tokens.dtype,
-    )
-    view_shape = (1,) * (tokens.dim() - 2) + (sequence_length, 1)
-    positions = positions.view(view_shape)
-
-    content = tokens.mean(dim=-2)
-    ordered = (tokens * positions).mean(dim=-2)
-    boundary = tokens[..., -1, :] - tokens[..., 0, :]
-    return F.normalize(torch.cat([content, ordered, boundary], dim=-1), dim=-1)
+    ranks = ranks.to(device=device, dtype=torch.float32)
+    if ranks.dim() == 1:
+        if ranks.numel() != negatives:
+            raise ValueError("rank vector length must match the negative dimension")
+        ranks = ranks[None, :].expand(batch, negatives)
+    elif ranks.shape != (batch, negatives):
+        raise ValueError(
+            "`negative_ranks` must be shaped [negatives] or [batch, negatives], "
+            f"got {tuple(ranks.shape)}"
+        )
+    return ranks
 
 
-def _flatten_tokens(tokens: "torch.Tensor") -> "torch.Tensor":
-    if tokens.dim() < 2:
-        raise ValueError("token tensor must have at least 2 dimensions")
-    return tokens.reshape(-1, tokens.shape[-1])
+def _hierarchy_loss(
+    similarities: "torch.Tensor",
+    ranks: "torch.Tensor",
+    *,
+    margin: float,
+) -> "torch.Tensor":
+    milder = ranks[:, :, None] < ranks[:, None, :]
+    if not milder.any():
+        return similarities.new_tensor(0.0)
+
+    sim_mild = similarities[:, :, None]
+    sim_severe = similarities[:, None, :]
+    penalties = F.relu(margin + sim_severe - sim_mild)
+    return penalties[milder].mean()
+
+
+def _sample_bandwidth(
+    predicted: "torch.Tensor",
+    target: "torch.Tensor",
+    bandwidth: float | None,
+) -> float:
+    if bandwidth is not None:
+        return float(bandwidth)
+
+    with torch.no_grad():
+        joint = torch.cat([predicted, target], dim=0)
+        pairwise = torch.pdist(joint, p=2).pow(2)
+        positive = pairwise[pairwise > 0]
+        if not positive.numel():
+            return 1.0
+        return float(positive.median().clamp_min(1e-6))
 
 
 def _rbf_kernel(x: "torch.Tensor", y: "torch.Tensor", gamma: float) -> "torch.Tensor":

@@ -9,7 +9,7 @@ but logically inverted render sequences.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Iterable, Mapping
 
 
 @dataclass(frozen=True)
@@ -67,6 +67,7 @@ class NegativeSampleConfig:
     include_adjacent_swap: bool = True
     include_rotation: bool = True
     max_negatives_per_sample: int = 3
+    max_adjacent_swaps_per_sample: int = 3
 
 
 def make_order_negatives(
@@ -79,28 +80,57 @@ def make_order_negatives(
     if len(sample.steps) < 2:
         return []
 
-    candidates: list[tuple[str, tuple[str, ...]]] = []
+    buckets: dict[int, list[tuple[str, str, tuple[str, ...]]]] = {}
 
     if config.include_reverse:
-        candidates.append(("reverse", tuple(reversed(sample.steps))))
+        _add_candidate(
+            buckets,
+            severity=3,
+            corruption_family="reverse",
+            corruption="reverse",
+            steps=tuple(reversed(sample.steps)),
+        )
 
     if config.include_adjacent_swap:
-        for index in range(len(sample.steps) - 1):
+        for index in _spread_indices(
+            len(sample.steps) - 1,
+            config.max_adjacent_swaps_per_sample,
+        ):
             swapped = list(sample.steps)
             swapped[index], swapped[index + 1] = swapped[index + 1], swapped[index]
-            candidates.append((f"swap_{index}_{index + 1}", tuple(swapped)))
+            _add_candidate(
+                buckets,
+                severity=1,
+                corruption_family="adjacent_swap",
+                corruption=f"swap_{index}_{index + 1}",
+                steps=tuple(swapped),
+            )
 
     if config.include_rotation and len(sample.steps) > 2:
-        candidates.append(("rotate_left", sample.steps[1:] + sample.steps[:1]))
+        _add_candidate(
+            buckets,
+            severity=2,
+            corruption_family="rotation",
+            corruption="rotate_left",
+            steps=sample.steps[1:] + sample.steps[:1],
+        )
 
     negatives: list[RotSample] = []
     seen = {sample.steps}
-    for corruption, steps in candidates:
+    for severity, corruption_family, corruption, steps in _balanced_candidates(buckets):
         if steps in seen:
             continue
         seen.add(steps)
         metadata = dict(sample.metadata or {})
-        metadata.update({"is_negative": True, "corruption": corruption})
+        metadata.update(
+            {
+                "is_negative": True,
+                "corruption": corruption,
+                "corruption_family": corruption_family,
+                "severity": severity,
+                "preference_rank": severity,
+            }
+        )
         negatives.append(
             replace(
                 sample,
@@ -112,6 +142,48 @@ def make_order_negatives(
         if len(negatives) >= config.max_negatives_per_sample:
             break
     return negatives
+
+
+def _add_candidate(
+    buckets: dict[int, list[tuple[str, str, tuple[str, ...]]]],
+    *,
+    severity: int,
+    corruption_family: str,
+    corruption: str,
+    steps: tuple[str, ...],
+) -> None:
+    buckets.setdefault(severity, []).append((corruption_family, corruption, steps))
+
+
+def _balanced_candidates(
+    buckets: dict[int, list[tuple[str, str, tuple[str, ...]]]]
+) -> Iterable[tuple[int, str, str, tuple[str, ...]]]:
+    """Yield one item per severity before cycling back for extras."""
+
+    severities = sorted(buckets)
+    while any(buckets.values()):
+        for severity in severities:
+            bucket = buckets.get(severity, [])
+            if bucket:
+                corruption_family, corruption, steps = bucket.pop(0)
+                yield severity, corruption_family, corruption, steps
+
+
+def _spread_indices(num_positions: int, max_count: int) -> list[int]:
+    """Select adjacent-swap positions across the whole reasoning chain."""
+
+    if num_positions <= 0 or max_count <= 0:
+        return []
+    count = min(num_positions, max_count)
+    if count == 1:
+        return [num_positions // 2]
+
+    raw = [round(index * (num_positions - 1) / (count - 1)) for index in range(count)]
+    indices: list[int] = []
+    for index in raw:
+        if index not in indices:
+            indices.append(index)
+    return indices
 
 
 def batch_with_order_negatives(
