@@ -114,11 +114,20 @@ class ROTAlignmentLoss(_ModuleBase):
         compatibility alias for `rollout_tokens` and `rollout_target_tokens`.
         """
 
+        if predicted_tokens.dim() != 3 or predicted_tokens.shape != positive_tokens.shape:
+            raise ValueError(
+                "`predicted_tokens` and `positive_tokens` must both be rank-3 "
+                f"[batch, tokens, dim] tensors of identical shape, got "
+                f"{tuple(predicted_tokens.shape)} and {tuple(positive_tokens.shape)}. "
+                "PyTorch's loss functions silently broadcast mismatched shapes "
+                "instead of raising, so this is checked explicitly."
+            )
+
         zero = predicted_tokens.new_tensor(0.0)
         point = F.smooth_l1_loss(predicted_tokens, positive_tokens)
 
         preference = zero
-        if negative_tokens is not None:
+        if negative_tokens is not None and self.config.preference_weight != 0.0:
             resolved_negative_ranks = negative_ranks
             if resolved_negative_ranks is None and negative_metadata is not None:
                 resolved_negative_ranks = negative_rank_tensor(
@@ -206,14 +215,16 @@ def hierarchical_preference_loss(
     `order_margin` and `hierarchy_margin` are compared against
     `order_aware_sequence_similarity` gaps, which are averaged over the token
     (and token-transition) axis. A single localized corruption such as one
-    adjacent swap only perturbs O(1) of those positions, so the achievable gap
-    shrinks roughly as O(1/tokens) as the sequence gets longer, even for a
-    perfectly trained model. Margins validated against short sequences (e.g.
-    this repo's 4-8 token unit tests) can be mathematically unreachable at
-    RoT's real latent-token counts (32 or 64), leaving `loss/preference` with a
-    non-zero floor for adjacent-swap negatives that no amount of training
-    removes. Call `estimate_order_margin_ceiling(your_token_count)` before
-    trusting the default margins at your real scale.
+    adjacent swap only perturbs O(1) of those positions, so the *typical*
+    achievable gap under unstructured token geometry shrinks roughly as
+    O(1/tokens) as the sequence gets longer. Margins validated against short
+    sequences (e.g. this repo's 4-8 token unit tests) can be far out of scale
+    with RoT's real latent-token counts (32 or 64), which is worth checking
+    before trusting them -- call
+    `estimate_order_gap_scale(your_token_count, mode="optimized")` for a
+    scale estimate. That estimate is not a certified bound in either
+    direction: a trained model's token geometry need not resemble the random
+    or gradient-ascent-optimized sequences the helper probes.
     """
 
     if negative_tokens.dim() == 3:
@@ -306,54 +317,98 @@ def order_aware_sequence_similarity(
     return (1.0 - transition_weight) * aligned + transition_weight * transition
 
 
-def estimate_order_margin_ceiling(
+def estimate_order_gap_scale(
     tokens: int,
     dim: int = 32,
     *,
     corruption: str = "adjacent_swap",
     transition_weight: float = 0.5,
+    mode: str = "random",
     trials: int = 256,
+    optimize_steps: int = 150,
+    optimize_restarts: int = 3,
     device: "torch.device | str | None" = None,
 ) -> float:
-    """Monte Carlo ceiling for `order_aware_sequence_similarity` gaps.
+    """Estimate the scale of achievable `order_aware_sequence_similarity` gaps.
 
-    Estimates, for random Gaussian token sequences of length `tokens`, the
-    expected `similarity(x, x) - similarity(x, corrupted(x))` gap for the
-    requested corruption type. This is the gap a *perfectly trained* model
-    could realistically reach (predicted tokens exactly equal to the correct
-    rendering), so it is an upper bound on what `order_margin` or
-    `hierarchy_margin` can achieve for that corruption at this token count.
+    This is a calibration aid for `order_margin`/`hierarchy_margin`, not a
+    certified bound in either mode:
+
+    - `mode="random"` (default, cheap): the mean `similarity(x, x) -
+      similarity(x, corrupted(x))` gap over `trials` random Gaussian token
+      sequences. This is only a *typical-case* estimate under the assumption
+      that token geometry looks like isotropic random noise. Trained models
+      routinely do not: gradient descent can organize the tokens adjacent to
+      a corruption to be anti-correlated, which increases the achievable gap.
+      Concretely, at `tokens=32` the random-mode estimate is ~0.08, but a
+      short gradient-ascent search reliably finds token geometries reaching
+      ~0.16 (see `mode="optimized"`). Do **not** treat the random-mode number
+      as a ceiling, upper bound, or proof that a larger margin is
+      unreachable -- it is a lower-effort sanity check, not a feasibility
+      proof.
+    - `mode="optimized"` (slower): runs gradient ascent (with
+      `optimize_restarts` random restarts, keeping the best) directly on the
+      gap for `optimize_steps` steps per restart. This searches for token
+      geometries that make the gap as large as possible, giving a
+      substantially tighter estimate of what is achievable. It is still not a
+      certified supremum -- the search has a finite budget and the
+      optimization landscape is non-convex -- but a margin comfortably below
+      the optimized estimate is meaningfully better evidence of
+      reachability than a margin merely below the random-mode estimate.
+
+    Both modes report values for the *same* corruption in isolation; the
+    actual `hierarchical_preference_loss` combines several corruption types
+    and both `order_margin` and `hierarchy_margin`, so treat the result as a
+    scale check to sanity-test a configuration, not as a value to reverse
+    -engineer margins from.
 
     `corruption="adjacent_swap"` is the recommended check: it is the mildest
     corruption this repo generates (see `negative_sampling.NegativeSampleConfig`)
-    and therefore gives the smallest, most binding ceiling. If a configured
-    margin exceeds this estimate, `positive_vs_negative` in
-    `hierarchical_preference_loss` will have a non-zero floor for adjacent-swap
-    negatives regardless of model quality -- not a sign of a bug, but a
-    scale/margin mismatch worth knowing about before spending a training run
-    on it.
-
-    This is a diagnostic over random (untrained) embeddings, not a property of
-    any specific model. Treat the result as a rough scale check, not an exact
-    bound: a trained model's actual token geometry can differ from Gaussian
-    noise.
+    and therefore gives the smallest, most binding estimate.
     """
 
     if torch is None:
         raise ModuleNotFoundError("PyTorch is required for margin calibration")
     if tokens < 2:
         raise ValueError("`tokens` must be at least 2 to define an ordering")
-    if trials < 1:
-        raise ValueError("`trials` must be at least 1")
 
-    gaps = torch.empty(trials, device=device)
-    for trial in range(trials):
-        anchor = torch.randn(1, tokens, dim, device=device)
-        corrupted = _apply_corruption(anchor, corruption)
-        same = order_aware_sequence_similarity(anchor, anchor, transition_weight=transition_weight)
-        disrupted = order_aware_sequence_similarity(anchor, corrupted, transition_weight=transition_weight)
-        gaps[trial] = (same - disrupted).squeeze()
-    return float(gaps.mean())
+    if mode == "random":
+        if trials < 1:
+            raise ValueError("`trials` must be at least 1")
+        gaps = torch.empty(trials, device=device)
+        for trial in range(trials):
+            anchor = torch.randn(1, tokens, dim, device=device)
+            corrupted = _apply_corruption(anchor, corruption)
+            same = order_aware_sequence_similarity(anchor, anchor, transition_weight=transition_weight)
+            disrupted = order_aware_sequence_similarity(anchor, corrupted, transition_weight=transition_weight)
+            gaps[trial] = (same - disrupted).squeeze()
+        return float(gaps.mean())
+
+    if mode == "optimized":
+        if optimize_steps < 1:
+            raise ValueError("`optimize_steps` must be at least 1")
+        if optimize_restarts < 1:
+            raise ValueError("`optimize_restarts` must be at least 1")
+        best_gap = float("-inf")
+        for _ in range(optimize_restarts):
+            anchor = torch.randn(1, tokens, dim, device=device, requires_grad=True)
+            optimizer = torch.optim.Adam([anchor], lr=0.1)
+            for _ in range(optimize_steps):
+                optimizer.zero_grad()
+                corrupted = _apply_corruption(anchor, corruption)
+                same = order_aware_sequence_similarity(anchor, anchor, transition_weight=transition_weight)
+                disrupted = order_aware_sequence_similarity(anchor, corrupted, transition_weight=transition_weight)
+                gap = (same - disrupted).squeeze()
+                (-gap).backward()
+                optimizer.step()
+            with torch.no_grad():
+                corrupted = _apply_corruption(anchor, corruption)
+                same = order_aware_sequence_similarity(anchor, anchor, transition_weight=transition_weight)
+                disrupted = order_aware_sequence_similarity(anchor, corrupted, transition_weight=transition_weight)
+                best_gap = max(best_gap, (same - disrupted).item())
+        return best_gap
+
+    raise ValueError(f"unknown mode {mode!r}; expected 'random' or 'optimized'")
 
 
 def _apply_corruption(tokens: "torch.Tensor", corruption: str) -> "torch.Tensor":
@@ -390,14 +445,15 @@ def content_set_alignment_loss(
     Use this on content-only/position-stripped token views when order supervision
     is handled by the preference loss. That avoids asking the same embedding
     subspace to be both permutation-sensitive and permutation-invariant. A
-    clone, detach, rescale, or per-feature affine copy of the ordered stream
-    (mean-centering included) is not a valid content view; see
-    `_reject_ordered_view_leakage`. This check is a runtime lint, not a proof:
-    it can only catch views that are numerically explainable as an affine
-    function of the ordered stream. It cannot verify that a distinct, non-affine
-    (e.g. learned) view has actually discarded positional information -- that
-    remains an architecture-level claim to validate by ablation (see
-    `docs/HANDOFF.md`).
+    clone, detach, rescale, or other invertible per-feature affine copy of the
+    ordered stream (mean-centering included) is not a valid content view; see
+    `_reject_ordered_view_leakage`. This check is a narrow runtime lint, not a
+    proof: it only catches views explainable as a *diagonal* (per-feature,
+    not cross-channel) invertible affine map of the ordered stream. It cannot
+    catch a fixed channel permutation or other invertible linear mixing across
+    features, and it cannot verify that a distinct, non-affine (e.g. learned)
+    view has actually discarded positional information -- those remain
+    architecture-level claims to validate by ablation (see `docs/HANDOFF.md`).
     """
 
     return _per_sample_set_alignment_loss(
@@ -601,6 +657,7 @@ def _resolve_content_set_tokens(
 
 
 _MIN_TOKENS_FOR_AFFINE_LEAKAGE_CHECK = 4
+_MIN_INVERTIBLE_SCALE_RATIO = 1e-3
 
 
 def _reject_ordered_view_leakage(
@@ -611,17 +668,41 @@ def _reject_ordered_view_leakage(
 ) -> None:
     """Reject common fake content views that preserve the ordered token stream.
 
-    This is necessarily a heuristic, not a formal proof of permutation
-    invariance: it can only catch views that are numerically reconstructible
-    from the ordered stream through a per-sample, per-feature affine map
-    (identity, clone/detach, uniform rescaling, mean-centering, or any
-    combination `scale * ordered + offset` applied identically to every
-    token). All of those preserve full per-token identity -- and therefore
-    full order information -- because the transform is invertible per token.
+    This is a narrow, explicitly scoped heuristic, not a formal proof of
+    permutation invariance. It only catches views reconstructible from the
+    ordered stream through an *invertible, per-feature-independent (diagonal)*
+    affine map (identity, clone/detach, uniform rescaling, mean-centering, or
+    any combination `scale * ordered + offset` applied identically to every
+    token, with `scale` bounded away from zero). Those preserve full per-token
+    identity -- and therefore full order information -- because the transform
+    can be inverted per token.
+
+    Two things this check does *not* catch, deliberately:
+
+    - **Cross-channel invertible linear mixing** (a fixed channel permutation
+      or orthogonal matrix applied to every token, e.g. `ordered @ Q`). Such
+      transforms are just as order-preserving as a diagonal affine map, but
+      detecting them in general requires fitting a full `dim x dim` matrix per
+      sample. At RoT's real scale (tokens far fewer than the hidden
+      dimension), that fit is underdetermined and reproduces *any* same-shape
+      tensor -- including a genuinely independent one -- to near-zero
+      residual, which would make the check reject every content view
+      unconditionally. Catching this class of bypass is left as an
+      architecture-level review, not a runtime check.
+    - **Degenerate (non-invertible) affine fits.** A view that collapses
+      toward a per-sample constant (e.g. a single content vector broadcast to
+      every token slot) can trivially satisfy `view ~= 0 * ordered + offset`,
+      but a representation that does not vary across token positions cannot
+      encode *which* position produced which row in the first place -- it is
+      not "leaking" order information, it never had any to leak. Such fits are
+      excluded by requiring the fitted `scale` to be bounded away from zero
+      relative to the view's own magnitude.
+
     A distinct tensor that fails this check is not thereby proven to be a
-    genuine content-only view; it has only cleared the cheapest, most common
-    accidental reuses (see `docs/HANDOFF.md` for why a static tensor pair can
-    never fully certify "this view forgot which position produced which row").
+    genuine content-only view; it has only cleared the specific, narrow class
+    of accidental reuses described above (see `docs/HANDOFF.md` for why a
+    static tensor pair can never fully certify "this view forgot which
+    position produced which row").
     """
 
     if set_tokens is ordered_tokens:
@@ -652,7 +733,25 @@ def _reject_ordered_view_leakage(
 
     scale, offset = _fit_per_feature_affine(ordered, view)
     reconstructed = ordered * scale + offset
-    if torch.allclose(view, reconstructed, rtol=1e-4, atol=1e-5):
+    if not torch.allclose(view, reconstructed, rtol=1e-4, atol=1e-5):
+        return
+
+    # The affine fit explains `view`, but only a *bounded-away-from-zero*
+    # scale means the map is actually invertible per token. A near-zero scale
+    # means `view` is close to a per-sample constant regardless of `ordered`
+    # (see the degenerate-fit note above) -- allow it. Magnitudes are computed
+    # on the *centered* tensors (mean-subtracted along the token axis), not
+    # the raw values: a raw second moment is dominated by a large additive
+    # offset (e.g. `view = ordered + 1e6`), which would dilute
+    # `normalized_scale` toward zero and let an otherwise-obvious affine leak
+    # through purely because of its offset's magnitude. Centering removes
+    # that dependence, since a per-sequence constant cancels out exactly.
+    view_centered = view - view.mean(dim=-2, keepdim=True)
+    ordered_centered = ordered - ordered.mean(dim=-2, keepdim=True)
+    view_magnitude = view_centered.pow(2).mean().sqrt().clamp_min(1e-12)
+    ordered_magnitude = ordered_centered.pow(2).mean().sqrt().clamp_min(1e-12)
+    normalized_scale = scale.abs() * ordered_magnitude / view_magnitude
+    if bool((normalized_scale > _MIN_INVERTIBLE_SCALE_RATIO).any()):
         raise ValueError(
             f"`{name}` is explainable as `scale * ordered + offset` (a "
             "per-feature affine transform shared across all tokens, which "

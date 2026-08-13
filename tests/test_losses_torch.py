@@ -7,7 +7,7 @@ from rot_extensions.losses import (
     ROTAlignmentLoss,
     chamfer_token_distance,
     content_set_alignment_loss,
-    estimate_order_margin_ceiling,
+    estimate_order_gap_scale,
     hierarchical_preference_loss,
     maximum_mean_discrepancy,
     order_aware_sequence_similarity,
@@ -226,6 +226,57 @@ def test_affine_leakage_check_skips_too_few_tokens_to_avoid_false_positives():
     assert output.set_alignment.item() >= 0.0
 
 
+def test_affine_leakage_check_allows_degenerate_broadcast_view():
+    """A single content vector repeated across every token slot is genuinely
+    order-free -- permuting it along the token axis is a no-op, so it cannot
+    leak which original token produced which row. It is also, mechanically,
+    a perfect fit for `scale=0, offset=constant`, so without an invertibility
+    check it would be false-flagged as an affine leak. It must be allowed."""
+
+    target = torch.randn(2, 8, 8)
+    predicted = target + 0.05 * torch.randn_like(target)
+    loss_fn = ROTAlignmentLoss(ROTAlignmentConfig(set_alignment_weight=0.25))
+
+    content_vector_predicted = torch.randn(2, 1, 8)
+    content_vector_target = torch.randn(2, 1, 8)
+
+    output = loss_fn(
+        predicted,
+        target,
+        set_predicted_tokens=content_vector_predicted.expand(2, 8, 8),
+        set_target_tokens=content_vector_target.expand(2, 8, 8),
+    )
+
+    assert output.set_alignment.item() >= 0.0
+
+
+def test_affine_leakage_check_does_not_catch_channel_permutation():
+    """Documents a known, deliberate scope limitation (not a bug to silently
+    rely on): a fixed channel permutation is fully invertible and therefore
+    just as order-preserving as the diagonal affine maps this check does
+    catch, but detecting arbitrary cross-channel linear mixing in general
+    would require fitting a full [dim, dim] matrix per sample. At RoT's real
+    scale (tokens far fewer than the hidden dimension), that fit is
+    underdetermined and reconstructs *any* same-shape tensor -- including a
+    genuinely independent one -- to near-zero residual, which would make the
+    check reject every content view unconditionally. So this case is
+    intentionally left uncaught; see `_reject_ordered_view_leakage`."""
+
+    target = torch.randn(2, 8, 8)
+    predicted = target + 0.05 * torch.randn_like(target)
+    loss_fn = ROTAlignmentLoss(ROTAlignmentConfig(set_alignment_weight=0.25))
+
+    perm = torch.randperm(8)
+    output = loss_fn(
+        predicted,
+        target,
+        set_predicted_tokens=predicted[..., perm],
+        set_target_tokens=target[..., perm],
+    )
+
+    assert output.set_alignment.item() >= 0.0
+
+
 def test_composite_loss_builds_negative_ranks_from_metadata():
     target = torch.eye(4).unsqueeze(0)
     predicted = target + 0.01 * torch.randn_like(target)
@@ -290,6 +341,62 @@ def test_composite_loss_returns_corrected_metrics():
     assert "loss/set_alignment" in metrics
 
 
+def test_composite_loss_rejects_mismatched_predicted_positive_shapes():
+    """`F.smooth_l1_loss` silently broadcasts mismatched shapes instead of
+    raising, which would silently miscompute the supervision signal. Every
+    shape mismatch on a real (non-broadcastable-by-design) axis must be
+    caught explicitly before reaching the loss function."""
+
+    predicted = torch.randn(2, 4, 8)
+    for bad_shape in [(1, 4, 8), (2, 1, 8), (2, 4, 1), (2, 4, 8, 1)]:
+        with pytest.raises(ValueError, match="shape"):
+            ROTAlignmentLoss()(predicted, torch.randn(*bad_shape))
+
+
+def test_affine_leakage_check_rejects_large_additive_offset():
+    """`view = ordered + huge_constant` is exactly as invertible-per-token
+    (and therefore order-preserving) as `view = ordered + small_constant`,
+    since a per-sequence constant offset is fully recoverable either way. The
+    fitted `scale` used to decide invertibility must not be normalized by a
+    magnitude that grows with the offset itself, or a large enough constant
+    would dilute it below the rejection threshold."""
+
+    target = torch.randn(2, 8, 8)
+    predicted = target + 0.05 * torch.randn_like(target)
+    loss_fn = ROTAlignmentLoss(ROTAlignmentConfig(set_alignment_weight=0.25))
+
+    for offset in (3.0, 100.0, 1000.0, 1e6):
+        with pytest.raises(ValueError, match="affine"):
+            loss_fn(
+                predicted,
+                target,
+                set_predicted_tokens=predicted + offset,
+                set_target_tokens=target + offset,
+            )
+
+
+def test_preference_branch_is_gated_by_its_own_weight():
+    """`preference_weight=0.0` must behave like the term is fully disabled --
+    including skipping the `negative_ranks` requirement -- so an ablation
+    dataloader that always carries negatives is not blocked by strict
+    validation for a loss term that contributes nothing to `total`. This
+    mirrors how `set_alignment_weight=0.0` already disables its own guards."""
+
+    target = torch.randn(2, 4, 8)
+    predicted = target + 0.05 * torch.randn_like(target)
+    negatives = torch.stack([target.roll(1, dims=1), torch.flip(target, dims=[1])], dim=1)
+    loss_fn = ROTAlignmentLoss(ROTAlignmentConfig(preference_weight=0.0))
+
+    output = loss_fn(predicted, target, negative_tokens=negatives)
+
+    assert output.preference.item() == 0.0
+    assert output.total.item() == pytest.approx(
+        ROTAlignmentConfig().point_alignment_weight
+        * torch.nn.functional.smooth_l1_loss(predicted, target).item(),
+        abs=1e-5,
+    )
+
+
 def test_maximum_mean_discrepancy_matches_reference_per_sample_loop():
     """Regression test for the batched-cdist rewrite: it must reproduce the
     original per-sample Python-loop computation exactly, including gradients.
@@ -336,33 +443,40 @@ def test_maximum_mean_discrepancy_matches_reference_per_sample_loop():
     assert vectorized_fixed_bw.item() == pytest.approx(reference_fixed_bw.item(), abs=1e-6)
 
 
-def test_order_margin_ceiling_shrinks_with_more_tokens():
+def test_order_gap_scale_random_mode_shrinks_with_more_tokens():
     """Quantifies the O(1/tokens) dilution documented on
-    `hierarchical_preference_loss`: a single adjacent swap perturbs a fixed
-    number of positions, so its detectability shrinks as sequences lengthen."""
+    `hierarchical_preference_loss`: under unstructured (random) token
+    geometry, a single adjacent swap perturbs a fixed number of positions, so
+    its detectability shrinks as sequences lengthen."""
 
     torch.manual_seed(0)
-    short_ceiling = estimate_order_margin_ceiling(8, trials=128)
-    long_ceiling = estimate_order_margin_ceiling(64, trials=128)
+    short_estimate = estimate_order_gap_scale(8, trials=128)
+    long_estimate = estimate_order_gap_scale(64, trials=128)
 
-    assert long_ceiling < short_ceiling / 2
+    assert long_estimate < short_estimate / 2
 
 
-def test_order_margin_ceiling_flags_default_margin_as_unreachable_at_rot_scale():
-    """At RoT's real latent-token counts (32-64, per the RoT paper's ablation
-    table), the library default `order_margin=0.2` is not achievable for the
-    mildest (adjacent-swap) negative even with a perfectly trained model."""
+def test_order_gap_scale_optimized_mode_exceeds_random_mode():
+    """Regression test for the "ceiling" overclaim this helper used to make:
+    `mode="random"` is a typical-case average, not a supremum. A short
+    gradient-ascent search reliably finds token geometries with a
+    substantially larger gap than the random-sampling average, so the random
+    estimate must never be treated as proof that a larger margin is
+    unreachable."""
 
     torch.manual_seed(0)
-    default_config = ROTAlignmentConfig()
+    random_estimate = estimate_order_gap_scale(32, trials=128, mode="random")
+    optimized_estimate = estimate_order_gap_scale(
+        32, mode="optimized", optimize_steps=100, optimize_restarts=2
+    )
 
-    for tokens in (32, 64):
-        ceiling = estimate_order_margin_ceiling(tokens, trials=192)
-        assert ceiling < default_config.order_margin
+    assert optimized_estimate > random_estimate * 1.5
 
 
-def test_order_margin_ceiling_rejects_invalid_inputs():
+def test_order_gap_scale_rejects_invalid_inputs():
     with pytest.raises(ValueError, match="tokens"):
-        estimate_order_margin_ceiling(1)
+        estimate_order_gap_scale(1)
     with pytest.raises(ValueError, match="corruption"):
-        estimate_order_margin_ceiling(8, corruption="segment_mismatch")
+        estimate_order_gap_scale(8, corruption="segment_mismatch")
+    with pytest.raises(ValueError, match="mode"):
+        estimate_order_gap_scale(8, mode="worst_case")

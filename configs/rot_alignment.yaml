@@ -16,11 +16,12 @@ loss:
   rollout_alignment_weight: 0.0
   # order_margin/hierarchy_margin were only validated against this repo's 4-8
   # token unit tests. They are compared against a similarity gap averaged over
-  # the token sequence, so the achievable gap shrinks roughly as O(1/tokens).
-  # At RoT's real 32-64 token scale these defaults are unreachable for
-  # adjacent-swap negatives even with a perfect model -- call
-  # rot_extensions.estimate_order_margin_ceiling(tokens=<your count>) and
-  # recalibrate before trusting them.
+  # the token sequence, so the typical achievable gap under unstructured token
+  # geometry shrinks roughly as O(1/tokens). At RoT's real 32-64 token scale
+  # these defaults are far out of scale for adjacent-swap negatives -- call
+  # rot_extensions.estimate_order_gap_scale(tokens=<your count>, mode="optimized")
+  # before trusting them. That helper is a scale check, not a certified bound
+  # in either direction (see its docstring).
   order_margin: 0.2
   hierarchy_margin: 0.1
   preference_transition_weight: 0.5
@@ -30,8 +31,10 @@ loss:
   # Enable set alignment only with a real content-only/position-stripped view,
   # and only after an ablation confirms it does not regress order-disruption
   # accuracy (see README "Known Limitations"). Clone/detach/rescale/
-  # mean-centering of the ordered stream is not sufficient -- all are
-  # per-token affine transforms and are rejected as fake content views.
+  # mean-centering of the ordered stream is rejected as a fake content view
+  # (invertible per-feature affine transforms), but a fixed channel
+  # permutation or other cross-channel invertible mixing is NOT caught --
+  # passing this guard is not sufficient evidence a view is safe.
   require_set_content_views: true
 
 rollout:

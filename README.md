@@ -23,24 +23,26 @@ alignment loss can miss two important failure modes:
    `negative_ranks` for multi-negative hierarchy training, so missing rank
    labels fail loudly instead of silently falling back to flat triplets.
    The `order_margin`/`hierarchy_margin` thresholds are compared against a
-   similarity gap that is *averaged over the token sequence*, so the gap a
-   single localized corruption (e.g. one adjacent swap) can produce shrinks
-   roughly as O(1/tokens). At RoT's real latent-token counts (32 or 64), the
-   library defaults are mathematically unreachable for the mildest negative
-   type even with a perfect model — call `estimate_order_margin_ceiling(...)`
-   at your real token count before trusting the defaults (see Known
-   Limitations below).
+   similarity gap that is *averaged over the token sequence*, so the *typical*
+   gap a single localized corruption (e.g. one adjacent swap) produces under
+   unstructured token geometry shrinks roughly as O(1/tokens). At RoT's real
+   latent-token counts (32 or 64), the library defaults are far out of scale
+   with this typical-case estimate — call `estimate_order_gap_scale(...)` at
+   your real token count before trusting the defaults (see Known Limitations
+   below; that helper is a scale check, not a feasibility proof in either
+   direction).
 2. **Point-to-point overconstraint**: one token does not always correspond to
    one rendered visual atom. We add per-sample set alignment, implemented as
    bidirectional Chamfer token coverage with MMD as an option. This term is
    disabled by default and requires explicit content-only or position-stripped
    token views when enabled, because both Chamfer and MMD are permutation
    invariant and should not supervise the ordered stream used by the preference
-   loss. Identity, cloning, detaching, and any per-token affine transform of
-   the ordered stream (uniform rescaling and mean-centering included) are
-   rejected as fake content views, because all of them are invertible per
-   token and therefore leak full order information back into a loss that is
-   supposed to be permutation invariant.
+   loss. Identity, cloning, detaching, and any invertible per-feature
+   (diagonal) affine transform of the ordered stream (uniform rescaling and
+   mean-centering included) are rejected as fake content views, because all
+   of them can be inverted per token and therefore leak full order information
+   back into a loss that is supposed to be permutation invariant. This check
+   has a narrower, deliberately scoped blind spot — see Known Limitations.
 3. **Accumulated autoregressive bias**: the current code does not claim to
    implement the Self-Forcing paper's DMD/SiD/GAN objective. Instead it exposes
    a rollout-level alignment hook that compares full self-generated token
@@ -53,15 +55,27 @@ These are not implementation bugs so much as things the code cannot decide
 for you. Read this before turning on `set_alignment_weight` or trusting the
 default margins in a real training run.
 
-- **The content-view guard is a lint, not a proof.** `_reject_ordered_view_leakage`
-  can only catch views that are numerically reconstructible from the ordered
-  stream through a per-sample, per-feature affine map. It cannot verify that a
-  distinct, non-affine (e.g. learned) view has actually discarded positional
-  information — no static tensor-pair inspection can decide that in general.
-  Whether a "content-only" view genuinely forgot token order is an
-  architecture-level property to validate empirically (e.g. the
-  order-disruption ablation in Near-Term TODOs), not something this library
-  can certify for you.
+- **The content-view guard is a narrow lint, not a proof, and its scope is
+  deliberately limited.** `_reject_ordered_view_leakage` only catches views
+  reconstructible from the ordered stream through an *invertible, per-feature
+  (diagonal)* affine map. It does **not** catch a fixed channel permutation or
+  other invertible linear mixing across feature channels (e.g. `ordered @ Q`
+  for an orthogonal `Q`) — those are just as order-preserving, but detecting
+  them in general requires fitting a full `dim x dim` matrix per sample, and
+  at RoT's real scale (tokens far fewer than the hidden dimension) that fit is
+  underdetermined and reconstructs *any* same-shape tensor to near-zero
+  residual, so attempting it would reject every content view unconditionally.
+  It also will not (and should not) flag a genuinely degenerate view — e.g. a
+  single content vector broadcast to every token slot — because a
+  representation that does not vary across token positions cannot encode
+  which position produced which row in the first place; the guard requires
+  the fitted affine map to be invertible (`scale` bounded away from zero)
+  before treating it as a leak. None of this proves a distinct, non-affine
+  (e.g. learned) view has actually discarded positional information — no
+  static tensor-pair inspection can decide that in general. Whether a
+  "content-only" view genuinely forgot token order is an architecture-level
+  property to validate empirically (e.g. the order-disruption ablation in
+  Near-Term TODOs), not something this library can certify for you.
 - **Set-level alignment may be in tension with the very problem idea 1 is
   solving, for this specific domain.** MoFlow's IMLE motivation is that K
   *independent, genuinely exchangeable* stochastic hypotheses of a scene
@@ -74,13 +88,18 @@ default margins in a real training run.
   evidence — e.g. an ablation showing order-disruption accuracy does not
   regress — that set alignment on your specific content view is not
   reintroducing the order-blindness idea 1 was added to fix.
-- **Margins need calibrating to your real token count.** See
-  `estimate_order_margin_ceiling` and the `hierarchical_preference_loss`
-  docstring. Margins that look reasonable against this repo's 4-8 token unit
-  tests can be unreachable at RoT's real 32-64 token scale, leaving
-  `loss/preference` with a non-zero floor for adjacent-swap negatives that no
-  amount of training removes — that is a scale/margin mismatch, not evidence
-  the model has failed to learn.
+- **Margin calibration is a scale check, not a feasibility proof.** See
+  `estimate_order_gap_scale` and the `hierarchical_preference_loss` docstring.
+  Its `mode="random"` (cheap) estimate is a *typical-case average* over
+  unstructured Gaussian token geometry, not a supremum: at `tokens=32` it
+  reads ~0.08, but a short gradient-ascent search (`mode="optimized"`)
+  reliably finds token geometries reaching ~0.16 — almost double. Neither
+  number is a certified bound; a trained model's actual token geometry need
+  not resemble either probe. Treat both as sanity checks: margins that look
+  reasonable against this repo's 4-8 token unit tests can be far out of scale
+  with RoT's real 32-64 token count, which is worth knowing before spending a
+  training run on it, but a low estimate is evidence to investigate, not
+  proof that a margin is mathematically unreachable.
 
 ## What Is Implemented
 
@@ -91,8 +110,10 @@ default margins in a real training run.
 - `rot_extensions/losses.py`: composite loss with point alignment,
   hierarchical order preference, explicit content-view Chamfer/MMD set
   alignment, and rollout-level holistic alignment. Also exposes
-  `estimate_order_margin_ceiling`, a Monte Carlo helper for checking whether
-  `order_margin`/`hierarchy_margin` are achievable at a given token count.
+  `estimate_order_gap_scale`, a calibration helper (random-sampling or
+  gradient-ascent-optimized) for sanity-checking `order_margin`/
+  `hierarchy_margin` against a given token count -- see its docstring for why
+  neither mode is a certified bound.
 - `rot_extensions/self_forcing.py`: rollout-alignment scheduler and diagnostic
   drift helpers. The legacy `SelfForcing*` names are compatibility aliases.
 - `scripts/prepare_order_negatives.py`: CLI to expand JSONL data with order
@@ -143,13 +164,16 @@ loss = output.total
 ```
 
 Before relying on the default `order_margin`/`hierarchy_margin` at your real
-token count, check whether they are even reachable:
+token count, sanity-check their scale (this is a calibration aid, not a proof
+of feasibility -- see the docstring):
 
 ```python
-from rot_extensions import estimate_order_margin_ceiling
+from rot_extensions import estimate_order_gap_scale
 
-ceiling = estimate_order_margin_ceiling(tokens=64)  # your real latent-token count
-print(ceiling)  # if this is below your configured order_margin, expect a non-zero loss floor
+tokens = 64  # your real latent-token count
+typical = estimate_order_gap_scale(tokens, mode="random")
+achievable = estimate_order_gap_scale(tokens, mode="optimized")
+print(typical, achievable)  # both well below order_margin is worth investigating before training
 ```
 
 Smoke test, once PyTorch is available:
@@ -200,13 +224,17 @@ into:
   `negative_rank_tensor` to carry `preference_rank` metadata into the tensor
   loss.
 - stage 1: enable point + hierarchical preference while the LLM is frozen. Call
-  `estimate_order_margin_ceiling` at the real latent-token count and recalibrate
-  `order_margin`/`hierarchy_margin` if the defaults are unreachable there. Add
-  content-space set alignment only after the trainer exposes a content-only or
-  position-stripped token view, and only after an order-disruption ablation
-  shows it does not regress order sensitivity (see Known Limitations). Do not
-  use `predicted_tokens.clone()`, `predicted_tokens.detach()`,
-  `predicted_tokens * c`, or any other per-token affine transform as that view.
+  `estimate_order_gap_scale` at the real latent-token count and reconsider
+  `order_margin`/`hierarchy_margin` if the defaults are far out of scale there.
+  Add content-space set alignment only after the trainer exposes a
+  content-only or position-stripped token view, and only after an
+  order-disruption ablation shows it does not regress order sensitivity (see
+  Known Limitations). Do not use `predicted_tokens.clone()`,
+  `predicted_tokens.detach()`, `predicted_tokens * c`, or any other invertible
+  per-feature affine transform as that view -- these are rejected at runtime,
+  but a fixed channel permutation or other cross-channel linear mixing is not
+  (see Known Limitations), so passing the guard is not sufficient evidence the
+  view is safe.
 - stage 2: use the rollout hook only after deciding how RoT should produce
   full self-generated token sequences; do not treat it as teacher-forcing
   scheduled sampling.

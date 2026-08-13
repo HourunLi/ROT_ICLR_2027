@@ -1,3 +1,8 @@
+import subprocess
+import sys
+
+import pytest
+
 from rot_extensions.negative_sampling import (
     NegativeSampleConfig,
     RotSample,
@@ -73,6 +78,52 @@ def test_adjacent_swap_count_is_not_silently_reduced():
     corruptions = [item.metadata["corruption"] for item in negatives]
     assert len(corruptions) == 5
     assert len(set(corruptions)) == 5
+
+
+def test_zero_max_negatives_returns_empty_list():
+    """`max_negatives_per_sample=0` means "generate no negatives," not "the
+    length check never gets a chance to run because it's evaluated after the
+    first append." Regression test for a check-after-append ordering bug."""
+
+    sample = RotSample(sample_id="case-3", question="q", steps=("look", "compare", "answer"))
+
+    negatives = make_order_negatives(sample, NegativeSampleConfig(max_negatives_per_sample=0))
+
+    assert negatives == []
+
+
+def test_negative_max_counts_are_rejected():
+    with pytest.raises(ValueError, match="max_negatives_per_sample"):
+        NegativeSampleConfig(max_negatives_per_sample=-1)
+    with pytest.raises(ValueError, match="max_adjacent_swaps_per_sample"):
+        NegativeSampleConfig(max_adjacent_swaps_per_sample=-1)
+
+
+def test_default_sample_id_is_stable_across_processes():
+    """`hash()` on strings is randomized per process by default (PYTHONHASHSEED),
+    so a fallback id built from it would silently differ every run for the
+    same input -- breaking reproducibility of both the sample id and the
+    negative ids derived from it. Verified with a golden value (pins the
+    algorithm, not just self-consistency) and across three fresh
+    subprocesses (catches exactly the cross-process randomization bug)."""
+
+    sample = RotSample.from_mapping({"question": "q", "steps": ["a", "b", "c"]})
+    assert sample.sample_id == "778fa1b6c4e4b353"
+
+    code = (
+        "from rot_extensions.negative_sampling import RotSample\n"
+        "print(RotSample.from_mapping({'question': 'q', 'steps': ['a', 'b', 'c']}).sample_id)\n"
+    )
+    ids = set()
+    for _ in range(3):
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        ids.add(result.stdout.strip())
+    assert ids == {"778fa1b6c4e4b353"}
 
 
 def test_preference_ranks_are_extracted_from_negative_metadata():
