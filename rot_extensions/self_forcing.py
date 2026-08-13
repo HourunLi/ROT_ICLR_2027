@@ -1,4 +1,4 @@
-"""Teacher-forcing to self-forcing schedules for autoregressive RoT tokens."""
+"""Rollout-level curriculum helpers for autoregressive RoT tokens."""
 
 from __future__ import annotations
 
@@ -6,22 +6,20 @@ import math
 
 try:
     import torch
-    import torch.nn.functional as F
 except ModuleNotFoundError:  # pragma: no cover - lets docs import without torch.
     torch = None
-    F = None
 
-from .config import SelfForcingConfig
+from .config import RolloutAlignmentConfig
 
 
-class SelfForcingScheduler:
-    """Smoothly increases self-forced rollout pressure during training."""
+class RolloutAlignmentScheduler:
+    """Smoothly increases holistic rollout-alignment pressure during training."""
 
-    def __init__(self, config: SelfForcingConfig | None = None) -> None:
-        self.config = config or SelfForcingConfig()
+    def __init__(self, config: RolloutAlignmentConfig | None = None) -> None:
+        self.config = config or RolloutAlignmentConfig()
 
     def weight(self, step: int) -> float:
-        """Return the global self-forcing loss multiplier for a train step."""
+        """Return the global rollout-alignment loss multiplier for a train step."""
 
         cfg = self.config
         if step < cfg.warmup_steps:
@@ -34,35 +32,32 @@ class SelfForcingScheduler:
         return cfg.start_weight + (cfg.end_weight - cfg.start_weight) * smooth_progress
 
 
-def compute_token_distance_weights(
+def binary_token_drift(
     generated_tokens: "torch.Tensor",
     target_tokens: "torch.Tensor",
-    *,
-    temperature: float = 0.25,
-    max_weight: float = 2.0,
-    eps: float = 1e-8,
+    *_: object,
+    **__: object,
 ) -> "torch.Tensor":
-    """Convert generated-vs-target token distance into per-token loss weights.
+    """Return token mismatch indicators for discrete ids.
 
-    The farther a self-forced token drifts from the teacher-forced target, the
-    higher its correction weight becomes. This matches the user's idea of
-    gradually exposing accumulated bias and penalizing it more strongly.
+    This helper is kept for diagnostics only. It is intentionally not used as a
+    loss weight because distance-weighted index-wise correction would turn the
+    rollout term back into scheduled sampling / teacher-forcing pressure.
     """
 
     if torch is None:
-        raise ModuleNotFoundError("PyTorch is required for token distance weights")
+        raise ModuleNotFoundError("PyTorch is required for token drift diagnostics")
 
     if generated_tokens.shape != target_tokens.shape:
         raise ValueError(
             "`generated_tokens` and `target_tokens` must have the same shape, "
             f"got {tuple(generated_tokens.shape)} and {tuple(target_tokens.shape)}"
         )
+    return (generated_tokens != target_tokens).to(torch.float32)
 
-    if generated_tokens.dtype in (torch.long, torch.int, torch.int64):
-        distance = (generated_tokens != target_tokens).to(torch.float32)
-    else:
-        distance = 1.0 - F.cosine_similarity(generated_tokens, target_tokens, dim=-1, eps=eps)
-        distance = distance.clamp_min(0.0)
 
-    weights = 1.0 + distance / max(temperature, eps)
-    return weights.clamp(max=max_weight)
+# Backward-compatible aliases. New code should use RolloutAlignmentScheduler and
+# should not treat this module as an implementation of the Self-Forcing paper's
+# DMD/SiD/GAN training objective.
+SelfForcingScheduler = RolloutAlignmentScheduler
+compute_token_distance_weights = binary_token_drift

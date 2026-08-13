@@ -7,19 +7,22 @@ negative_sampling:
   include_adjacent_swap: true
   include_rotation: true
   max_negatives_per_sample: 3
+  max_adjacent_swaps_per_sample: 3
 
 loss:
   point_alignment_weight: 1.0
-  triplet_weight: 0.5
-  mmd_weight: 0.25
-  self_forcing_weight: 0.2
-  triplet_margin: 0.2
+  preference_weight: 0.5
+  set_alignment_weight: 0.25
+  rollout_alignment_weight: 0.0
+  order_margin: 0.2
+  hierarchy_margin: 0.1
+  set_alignment_type: chamfer
   mmd_bandwidth: null
 
-self_forcing:
+rollout:
   warmup_steps: 1000
   ramp_steps: 8000
   start_weight: 0.0
   end_weight: 1.0
-  distance_temperature: 0.25
-  max_distance_weight: 2.0
+  loss_type: chamfer
+  detach_target: true

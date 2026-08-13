@@ -5,8 +5,8 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "rot-iclr-2027"
 version = "0.1.0"
-description = "Render-of-Thought extensions for temporal order, set-level alignment, and self-forcing."
-requires-python = ">=3.10"
+description = "Render-of-Thought extensions for temporal order, set-level alignment, and rollout alignment."
+requires-python = ">=3.9"
 dependencies = []
 
 [project.optional-dependencies]

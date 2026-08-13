@@ -1,9 +1,9 @@
-from rot_extensions import SelfForcingConfig, SelfForcingScheduler
+from rot_extensions import RolloutAlignmentConfig, RolloutAlignmentScheduler
 
 
-def test_self_forcing_scheduler_warms_up_and_ramps():
-    scheduler = SelfForcingScheduler(
-        SelfForcingConfig(
+def test_rollout_alignment_scheduler_warms_up_and_ramps():
+    scheduler = RolloutAlignmentScheduler(
+        RolloutAlignmentConfig(
             warmup_steps=10,
             ramp_steps=10,
             start_weight=0.0,
