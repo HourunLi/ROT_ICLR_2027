@@ -13,6 +13,25 @@ from dataclasses import dataclass, replace
 from typing import Any, Iterable, Mapping
 
 
+def _require_non_negative_int(value: Any, name: str) -> None:
+    """Validate a config count field is a non-negative `int`.
+
+    `bool` is excluded even though it is technically an `int` subclass in
+    Python, since `max_negatives_per_sample=True` is almost certainly a
+    mistake rather than a deliberate `1`. A `float` such as `2.5` would
+    otherwise pass a bare `< 0` check silently: it still compares against
+    `len(negatives)` in `make_order_negatives`'s loop guard, just with
+    fractional semantics nobody asked for, and it crashes downstream in
+    `_spread_indices` (`range()` requires an `int`) if used for
+    `max_adjacent_swaps_per_sample` instead.
+    """
+
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise TypeError(f"`{name}` must be an int, got {type(value).__name__} ({value!r})")
+    if value < 0:
+        raise ValueError(f"`{name}` must be >= 0, got {value}")
+
+
 @dataclass(frozen=True)
 class RotSample:
     """A rendered-reasoning sample before tensorization.
@@ -42,8 +61,8 @@ class RotSample:
         if steps is None:
             raise ValueError("sample must contain `steps` or a string `cot` field")
 
-        sample_id = str(item.get("id", item.get("sample_id", "")))
-        if not sample_id:
+        sample_id = _first_usable_id(item.get("id"), item.get("sample_id"))
+        if sample_id is None:
             sample_id = _stable_sample_id(item.get("question", ""), steps)
 
         metadata = {
@@ -76,15 +95,8 @@ class NegativeSampleConfig:
     max_adjacent_swaps_per_sample: int = 3
 
     def __post_init__(self) -> None:
-        if self.max_negatives_per_sample < 0:
-            raise ValueError(
-                f"`max_negatives_per_sample` must be >= 0, got {self.max_negatives_per_sample}"
-            )
-        if self.max_adjacent_swaps_per_sample < 0:
-            raise ValueError(
-                "`max_adjacent_swaps_per_sample` must be >= 0, got "
-                f"{self.max_adjacent_swaps_per_sample}"
-            )
+        _require_non_negative_int(self.max_negatives_per_sample, "max_negatives_per_sample")
+        _require_non_negative_int(self.max_adjacent_swaps_per_sample, "max_adjacent_swaps_per_sample")
 
 
 def make_order_negatives(
@@ -295,6 +307,27 @@ def _extract_preference_rank(item: RotSample | Mapping[str, Any]) -> float:
         if key in metadata:
             return float(metadata[key])
     raise ValueError("negative sample metadata must include `preference_rank` or `severity`")
+
+
+def _first_usable_id(*candidates: Any) -> str | None:
+    """Return the first candidate that is present and non-empty, as a string.
+
+    `dict.get("id", fallback)` only uses `fallback` when the key is *absent*,
+    not when its value is `None` -- so a record like `{"id": None,
+    "sample_id": "sid"}` (a common shape for partially-annotated data) would
+    previously resolve to the literal string `"None"` and silently ignore
+    the valid `sample_id`, with multiple such records all colliding on the
+    same `"None"` id. This treats `None` and `""` as "not usable" for every
+    candidate, in order, instead of only checking the first.
+    """
+
+    for candidate in candidates:
+        if candidate is None:
+            continue
+        text = str(candidate)
+        if text:
+            return text
+    return None
 
 
 def _stable_sample_id(question: Any, steps: Iterable[Any]) -> str:
