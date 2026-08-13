@@ -1,7 +1,9 @@
 from rot_extensions.negative_sampling import (
     NegativeSampleConfig,
     RotSample,
+    batch_preference_ranks,
     make_order_negatives,
+    preference_ranks_from_negatives,
 )
 
 
@@ -49,6 +51,44 @@ def test_adjacent_swaps_cover_late_positions_for_long_cot():
         "swap_4_5",
         "swap_8_9",
     ]
+
+
+def test_adjacent_swap_count_is_not_silently_reduced():
+    sample = RotSample(
+        sample_id="dense",
+        question="q",
+        steps=tuple(str(index) for index in range(6)),
+    )
+
+    negatives = make_order_negatives(
+        sample,
+        NegativeSampleConfig(
+            include_reverse=False,
+            include_rotation=False,
+            max_negatives_per_sample=5,
+            max_adjacent_swaps_per_sample=5,
+        ),
+    )
+
+    corruptions = [item.metadata["corruption"] for item in negatives]
+    assert len(corruptions) == 5
+    assert len(set(corruptions)) == 5
+
+
+def test_preference_ranks_are_extracted_from_negative_metadata():
+    sample = RotSample(
+        sample_id="case-2",
+        question="q",
+        steps=("look", "compare", "answer"),
+    )
+
+    negatives = make_order_negatives(sample, NegativeSampleConfig(max_negatives_per_sample=3))
+
+    assert preference_ranks_from_negatives(negatives) == (1.0, 2.0, 3.0)
+    assert batch_preference_ranks([negatives, negatives]) == (
+        (1.0, 2.0, 3.0),
+        (1.0, 2.0, 3.0),
+    )
 
 
 def test_from_mapping_splits_cot_lines():

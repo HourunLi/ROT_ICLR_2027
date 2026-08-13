@@ -23,12 +23,15 @@ class ROTAlignmentConfig:
 
     point_alignment_weight: float = 1.0
     preference_weight: float = 0.5
-    set_alignment_weight: float = 0.25
+    set_alignment_weight: float = 0.0
     rollout_alignment_weight: float = 0.0
     order_margin: float = 0.2
     hierarchy_margin: float = 0.1
+    preference_transition_weight: float = 0.5
     set_alignment_type: str = "chamfer"
     mmd_bandwidth: float | None = None
+    require_negative_ranks: bool = True
+    require_set_content_views: bool = True
     rollout: RolloutAlignmentConfig = field(default_factory=RolloutAlignmentConfig)
 
 

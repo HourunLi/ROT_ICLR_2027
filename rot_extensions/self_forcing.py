@@ -35,8 +35,6 @@ class RolloutAlignmentScheduler:
 def binary_token_drift(
     generated_tokens: "torch.Tensor",
     target_tokens: "torch.Tensor",
-    *_: object,
-    **__: object,
 ) -> "torch.Tensor":
     """Return token mismatch indicators for discrete ids.
 
@@ -53,11 +51,29 @@ def binary_token_drift(
             "`generated_tokens` and `target_tokens` must have the same shape, "
             f"got {tuple(generated_tokens.shape)} and {tuple(target_tokens.shape)}"
         )
+    if generated_tokens.is_floating_point() or target_tokens.is_floating_point():
+        raise TypeError(
+            "`binary_token_drift` expects discrete token-id tensors, not continuous embeddings"
+        )
+    if generated_tokens.dim() > 2:
+        raise ValueError(
+            "`binary_token_drift` expects `[tokens]` or `[batch, tokens]` token ids, "
+            f"got shape {tuple(generated_tokens.shape)}"
+        )
     return (generated_tokens != target_tokens).to(torch.float32)
+
+
+def compute_token_distance_weights(*_: object, **__: object) -> "torch.Tensor":
+    """Removed compatibility shim for the unsafe distance-weight API."""
+
+    raise RuntimeError(
+        "`compute_token_distance_weights` was removed because it silently turned "
+        "continuous RoT embeddings into scheduled-sampling-style weights. Use "
+        "`binary_token_drift` only for discrete token-id diagnostics."
+    )
 
 
 # Backward-compatible aliases. New code should use RolloutAlignmentScheduler and
 # should not treat this module as an implementation of the Self-Forcing paper's
 # DMD/SiD/GAN training objective.
 SelfForcingScheduler = RolloutAlignmentScheduler
-compute_token_distance_weights = binary_token_drift
