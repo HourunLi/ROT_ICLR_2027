@@ -39,8 +39,10 @@ def main() -> None:
             rollout=RolloutAlignmentConfig(warmup_steps=0, ramp_steps=10),
         )
     )
-    content_target = target - target.mean(dim=1, keepdim=True)
-    content_predicted = predicted - predicted.mean(dim=1, keepdim=True)
+    # Stand-in for a future content-only branch; do not derive this by
+    # clone/detach/mean-centering the ordered token stream.
+    content_target = torch.randn(batch, tokens, dim // 2)
+    content_predicted = content_target + 0.05 * torch.randn_like(content_target)
     output = loss_fn(
         predicted,
         target,

@@ -109,8 +109,8 @@ def test_composite_loss_requires_content_views_when_set_alignment_enabled():
 def test_composite_loss_accepts_explicit_content_views():
     target = torch.randn(2, 4, 8)
     predicted = target + 0.05 * torch.randn_like(target)
-    content_target = target - target.mean(dim=1, keepdim=True)
-    content_predicted = predicted - predicted.mean(dim=1, keepdim=True)
+    content_target = torch.randn(2, 4, 3)
+    content_predicted = content_target + 0.05 * torch.randn_like(content_target)
     loss_fn = ROTAlignmentLoss(ROTAlignmentConfig(set_alignment_weight=0.25))
 
     output = loss_fn(
@@ -121,6 +121,36 @@ def test_composite_loss_accepts_explicit_content_views():
     )
 
     assert output.set_alignment.item() > 0.0
+
+
+def test_composite_loss_rejects_clone_as_content_view():
+    target = torch.randn(2, 4, 8)
+    predicted = target + 0.05 * torch.randn_like(target)
+    loss_fn = ROTAlignmentLoss(ROTAlignmentConfig(set_alignment_weight=0.25))
+
+    with pytest.raises(ValueError, match="numerically identical"):
+        loss_fn(
+            predicted,
+            target,
+            set_predicted_tokens=predicted.detach(),
+            set_target_tokens=target.clone(),
+        )
+
+
+def test_composite_loss_rejects_mean_centered_content_view():
+    target = torch.randn(2, 4, 8)
+    predicted = target + 0.05 * torch.randn_like(target)
+    content_target = target - target.mean(dim=1, keepdim=True)
+    content_predicted = predicted - predicted.mean(dim=1, keepdim=True)
+    loss_fn = ROTAlignmentLoss(ROTAlignmentConfig(set_alignment_weight=0.25))
+
+    with pytest.raises(ValueError, match="Mean-centering"):
+        loss_fn(
+            predicted,
+            target,
+            set_predicted_tokens=content_predicted,
+            set_target_tokens=content_target,
+        )
 
 
 def test_composite_loss_builds_negative_ranks_from_metadata():

@@ -305,7 +305,9 @@ def content_set_alignment_loss(
 
     Use this on content-only/position-stripped token views when order supervision
     is handled by the preference loss. That avoids asking the same embedding
-    subspace to be both permutation-sensitive and permutation-invariant.
+    subspace to be both permutation-sensitive and permutation-invariant. A
+    clone, detach, or mean-centered copy of the ordered stream is not a valid
+    content view.
     """
 
     return _per_sample_set_alignment_loss(
@@ -476,14 +478,53 @@ def _resolve_content_set_tokens(
             )
         return predicted_tokens, positive_tokens
 
-    if require_content_views and (
-        set_predicted_tokens is predicted_tokens or set_target_tokens is positive_tokens
-    ):
-        raise ValueError(
-            "set-alignment content views must be distinct tensors from the ordered "
-            "token streams when `require_set_content_views=True`."
+    if require_content_views:
+        _reject_ordered_view_leakage(
+            ordered_tokens=predicted_tokens,
+            set_tokens=set_predicted_tokens,
+            name="set_predicted_tokens",
+        )
+        _reject_ordered_view_leakage(
+            ordered_tokens=positive_tokens,
+            set_tokens=set_target_tokens,
+            name="set_target_tokens",
         )
     return set_predicted_tokens, set_target_tokens
+
+
+def _reject_ordered_view_leakage(
+    *,
+    ordered_tokens: "torch.Tensor",
+    set_tokens: "torch.Tensor",
+    name: str,
+) -> None:
+    """Reject common fake content views that preserve the ordered token stream."""
+
+    if set_tokens is ordered_tokens:
+        raise ValueError(
+            f"`{name}` must come from a content-only or position-stripped branch, "
+            "not the ordered token tensor itself."
+        )
+
+    if set_tokens.shape != ordered_tokens.shape:
+        return
+
+    ordered = ordered_tokens.detach()
+    view = set_tokens.detach()
+    if torch.allclose(view, ordered, rtol=1e-5, atol=1e-6):
+        raise ValueError(
+            f"`{name}` is numerically identical to the ordered token stream. "
+            "A clone, detach, or direct alias is not a content-only view."
+        )
+
+    delta = view - ordered
+    per_sequence_offset = delta.mean(dim=-2, keepdim=True)
+    if torch.allclose(delta, per_sequence_offset, rtol=1e-5, atol=1e-6):
+        raise ValueError(
+            f"`{name}` only differs from the ordered stream by a per-sequence "
+            "offset. Mean-centering or bias-shifting preserves token order "
+            "geometry and is not a content-only view."
+        )
 
 
 def _hierarchy_loss(
