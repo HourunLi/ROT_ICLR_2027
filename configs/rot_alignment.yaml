@@ -20,6 +20,8 @@ loss:
   set_alignment_type: chamfer
   mmd_bandwidth: null
   require_negative_ranks: true
+  # Enable set alignment only with a real content-only/position-stripped view.
+  # Clone/detach/mean-centering of the ordered stream is not sufficient.
   require_set_content_views: true
 
 rollout:

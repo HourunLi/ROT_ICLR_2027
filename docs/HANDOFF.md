@@ -31,7 +31,8 @@ Proposed additions:
    MMD, but the stage-1 set term is disabled by default and requires explicit
    content-only/position-stripped views when enabled. Chamfer and MMD are both
    permutation-invariant; feeding the ordered RoT stream directly would still
-   conflict with the order-sensitive preference objective.
+   conflict with the order-sensitive preference objective. Clone/detach and
+   mean-centering are explicitly treated as invalid fake content views.
 3. Autoregressive generation accumulates bias. The earlier TF-to-SF wording was
    misleading. The Self-Forcing paper replaces teacher-forced frame-wise
    matching with inference-like rollout plus holistic distributional objectives.
@@ -133,7 +134,10 @@ python scripts/prepare_order_negatives.py \
 5. Leave `set_alignment_weight=0.0` until the model/trainer exposes a real
    content-only or position-stripped view. Once it exists, feed that view into
    `set_predicted_tokens` and `set_target_tokens`. Keep positional/order
-   information for the preference loss.
+   information for the preference loss. The code rejects identity, clone/detach,
+   and per-sequence offset transforms such as mean-centering, but it cannot
+   prove semantic position stripping for arbitrary learned views; that remains
+   an architecture contract to validate by ablation.
 6. In stage 2, only enable `rollout_alignment_weight` after the architecture has
    a real self-generated rollout. Pass `rollout_tokens` and a detached
    `rollout_target_tokens` distribution/sequence target. Avoid scheduled
@@ -152,7 +156,8 @@ python scripts/prepare_order_negatives.py \
   current order-aware preference loss.
 - Decide whether the set-alignment view should be produced by a learned
   content projection, by dropping positional channels, or by a separate token
-  head. Until then, keep stage-1 set alignment disabled.
+  head. Until then, keep stage-1 set alignment disabled. Do not document
+  mean-centering as a content-only construction.
 - Design a true Self-Forcing-inspired RoT stage only if full rollout sequences
   and holistic distributional supervision are available.
 - Run a small ablation:

@@ -28,7 +28,9 @@ alignment loss can miss two important failure modes:
    disabled by default and requires explicit content-only or position-stripped
    token views when enabled, because both Chamfer and MMD are permutation
    invariant and should not supervise the ordered stream used by the preference
-   loss.
+   loss. Cloning, detaching, or mean-centering the ordered stream is rejected as
+   a fake content view; the view should come from an architecture-level content
+   head, projection, or representation without positional information.
 3. **Accumulated autoregressive bias**: the current code does not claim to
    implement the Self-Forcing paper's DMD/SiD/GAN objective. Instead it exposes
    a rollout-level alignment hook that compares full self-generated token
@@ -142,7 +144,8 @@ into:
   loss.
 - stage 1: enable point + hierarchical preference while the LLM is frozen. Add
   content-space set alignment only after the trainer exposes a content-only or
-  position-stripped token view.
+  position-stripped token view. Do not use `predicted_tokens.clone()`,
+  `predicted_tokens.detach()`, or per-sequence mean-centering as that view.
 - stage 2: use the rollout hook only after deciding how RoT should produce
   full self-generated token sequences; do not treat it as teacher-forcing
   scheduled sampling.
