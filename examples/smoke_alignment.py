@@ -20,7 +20,7 @@ from rot_extensions import (
     ROTAlignmentConfig,
     ROTAlignmentLoss,
     RolloutAlignmentConfig,
-    estimate_order_margin_ceiling,
+    estimate_order_gap_scale,
 )
 
 
@@ -63,17 +63,25 @@ def main() -> None:
         print(f"{key}: {value:.6f}")
 
     print()
-    print("order_margin calibration (Monte Carlo ceiling for adjacent-swap gaps):")
+    print("order_margin calibration (neither mode is a certified bound -- see docstring):")
     for rot_tokens in (tokens, 32, 64):
-        ceiling = estimate_order_margin_ceiling(rot_tokens, trials=128)
-        status = "OK" if ceiling >= loss_fn.config.order_margin else "UNREACHABLE at default order_margin"
-        print(f"  tokens={rot_tokens:3d}  ceiling={ceiling:.4f}  [{status}]")
+        random_estimate = estimate_order_gap_scale(rot_tokens, trials=128, mode="random")
+        optimized_estimate = estimate_order_gap_scale(
+            rot_tokens, mode="optimized", optimize_steps=100, optimize_restarts=2
+        )
+        flag = "" if optimized_estimate >= loss_fn.config.order_margin else "  [below default order_margin]"
+        print(
+            f"  tokens={rot_tokens:3d}  random~{random_estimate:.4f}  "
+            f"optimized~{optimized_estimate:.4f}{flag}"
+        )
     print(
         "This toy example uses tokens=4, where the default margin is easy to "
-        "satisfy. RoT's real latent-token counts (32/64) are much longer, so "
-        "the same margin is likely unreachable there -- see the docstring on "
-        "`hierarchical_preference_loss` and docs/HANDOFF.md before reusing "
-        "these defaults at real scale."
+        "satisfy under either estimate. RoT's real latent-token counts (32/64) "
+        "are much longer, so the same margin is worth rechecking there -- see "
+        "the docstring on `hierarchical_preference_loss` and docs/HANDOFF.md. "
+        "The 'random' estimate is a typical-case average over unstructured "
+        "embeddings, not a ceiling; 'optimized' searches for token geometries "
+        "that make the gap larger, which is why it reads noticeably higher."
     )
 
 

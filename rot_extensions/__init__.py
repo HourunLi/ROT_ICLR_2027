@@ -5,7 +5,7 @@ from .losses import (
     ROTAlignmentLoss,
     ROTAlignmentLossOutput,
     content_set_alignment_loss,
-    estimate_order_margin_ceiling,
+    estimate_order_gap_scale,
     rollout_holistic_alignment_loss,
 )
 from .negative_sampling import (
@@ -35,7 +35,7 @@ __all__ = [
     "batch_preference_ranks",
     "binary_token_drift",
     "content_set_alignment_loss",
-    "estimate_order_margin_ceiling",
+    "estimate_order_gap_scale",
     "make_order_negatives",
     "negative_rank_tensor",
     "preference_ranks_from_negatives",
