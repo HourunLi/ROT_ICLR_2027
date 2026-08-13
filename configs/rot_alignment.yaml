@@ -14,14 +14,24 @@ loss:
   preference_weight: 0.5
   set_alignment_weight: 0.0
   rollout_alignment_weight: 0.0
+  # order_margin/hierarchy_margin were only validated against this repo's 4-8
+  # token unit tests. They are compared against a similarity gap averaged over
+  # the token sequence, so the achievable gap shrinks roughly as O(1/tokens).
+  # At RoT's real 32-64 token scale these defaults are unreachable for
+  # adjacent-swap negatives even with a perfect model -- call
+  # rot_extensions.estimate_order_margin_ceiling(tokens=<your count>) and
+  # recalibrate before trusting them.
   order_margin: 0.2
   hierarchy_margin: 0.1
   preference_transition_weight: 0.5
   set_alignment_type: chamfer
   mmd_bandwidth: null
   require_negative_ranks: true
-  # Enable set alignment only with a real content-only/position-stripped view.
-  # Clone/detach/mean-centering of the ordered stream is not sufficient.
+  # Enable set alignment only with a real content-only/position-stripped view,
+  # and only after an ablation confirms it does not regress order-disruption
+  # accuracy (see README "Known Limitations"). Clone/detach/rescale/
+  # mean-centering of the ordered stream is not sufficient -- all are
+  # per-token affine transforms and are rejected as fake content views.
   require_set_content_views: true
 
 rollout:
