@@ -102,11 +102,17 @@ decision and/or an ablation result from whoever wires this into official RoT.
 
 ## Implemented Files
 
+- `rot_extensions/__init__.py`: eagerly re-exports `.config` and
+  `.negative_sampling` (both torch-free), and lazily resolves `.losses`/
+  `.self_forcing` exports via module `__getattr__` (PEP 562) on first access.
+  `import rot_extensions` and `from rot_extensions.negative_sampling import
+  ...` never import torch as a side effect; accessing a torch-dependent name
+  like `rot_extensions.ROTAlignmentLoss` does, on first access only.
 - `rot_extensions/config.py`: dataclass configs for loss weights,
   explicitness guards, and rollout-alignment schedule.
 - `rot_extensions/negative_sampling.py`: `RotSample`,
   `make_order_negatives`, severity/rank metadata, JSON mapping helpers, and
-  rank tensorization helpers for collators.
+  rank tensorization helpers for collators. No torch dependency.
 - `rot_extensions/losses.py`: `ROTAlignmentLoss` with point alignment,
   hierarchical preference loss, explicit content-view Chamfer/MMD, rollout
   alignment, and `estimate_order_gap_scale` (`mode="random"` or
@@ -118,10 +124,11 @@ decision and/or an ablation result from whoever wires this into official RoT.
 - `rot_extensions/self_forcing.py`: rollout scheduler plus diagnostic drift
   helper. `SelfForcing*` names remain only as compatibility aliases.
 - `scripts/prepare_order_negatives.py`: expands JSONL data with order
-  negatives.
+  negatives. Torch-free (imports only `rot_extensions.negative_sampling`).
 - `configs/rot_alignment.yaml`: default experimental weights.
 - `examples/smoke_alignment.py`: tiny PyTorch usage example.
-- `tests/`: unit tests for sampling plus PyTorch loss/scheduler behavior.
+- `tests/`: unit tests for sampling plus PyTorch loss/scheduler behavior, and
+  `tests/test_lazy_imports.py` for the torch-laziness contract above.
 
 ## Paper And Code Survey
 
@@ -267,6 +274,38 @@ This package has been through several rounds of adversarial code audit
 test-suite execution). Findings and fixes, newest first, for whoever picks
 this up next:
 
+- **Round 7:** Three more issues from an external review of round 6's code,
+  all reproduced before fixing:
+  - `rot_extensions/__init__.py` eagerly imported `.losses` (torch-dependent)
+    at module load, so Python's requirement to run a package's `__init__.py`
+    before any of its submodules meant even `from
+    rot_extensions.negative_sampling import RotSample` -- a module with zero
+    torch dependency -- forced a `torch` import. This broke the round-6
+    subprocess-based `sample_id` reproducibility test in sandboxed
+    environments where torch is installed but fails to initialize (an OMP
+    shared-memory error observed during review), since that failure isn't a
+    `ModuleNotFoundError` and isn't caught by the existing `try/except
+    ModuleNotFoundError` guards. Fixed by making `.losses`/`.self_forcing`
+    exports lazy via module `__getattr__` (PEP 562); `.config` and
+    `.negative_sampling` (both torch-free) stay eager.
+  - `RotSample.from_mapping` used `item.get("id", item.get("sample_id",
+    ""))`. `dict.get(key, default)` only substitutes `default` when `key` is
+    *absent*, not when its value is `None` -- so `{"id": None, "sample_id":
+    "sid"}` (a realistic shape for partially-annotated data) resolved to the
+    literal string `"None"` and silently discarded the valid `sample_id`,
+    with every such record colliding on the same `"None"` id. Fixed with
+    `_first_usable_id`, which checks `id` then `sample_id` in order and skips
+    any candidate that is `None` or empty (a falsy-but-real id like `0` is
+    correctly kept).
+  - `NegativeSampleConfig.__post_init__` (added in round 6) only checked
+    `< 0`, not that the count fields were actually `int`.
+    `max_negatives_per_sample=2.5` silently produced 3 negatives (the `>=`
+    comparison against `len(negatives)` still "works" with fractional
+    semantics nobody asked for); `max_adjacent_swaps_per_sample=2.5` crashed
+    downstream in `_spread_indices` (`range()` requires an `int`). Fixed with
+    `_require_non_negative_int`, which also rejects `bool` despite it being
+    an `int` subclass in Python, since a boolean value here is almost
+    certainly a mistake.
 - **Round 6:** Five smaller, independent issues from an external review of
   round 5's code, all reproduced before fixing:
   - `forward()` called `F.smooth_l1_loss(predicted_tokens, positive_tokens)`
