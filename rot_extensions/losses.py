@@ -114,11 +114,20 @@ class ROTAlignmentLoss(_ModuleBase):
         compatibility alias for `rollout_tokens` and `rollout_target_tokens`.
         """
 
+        if predicted_tokens.dim() != 3 or predicted_tokens.shape != positive_tokens.shape:
+            raise ValueError(
+                "`predicted_tokens` and `positive_tokens` must both be rank-3 "
+                f"[batch, tokens, dim] tensors of identical shape, got "
+                f"{tuple(predicted_tokens.shape)} and {tuple(positive_tokens.shape)}. "
+                "PyTorch's loss functions silently broadcast mismatched shapes "
+                "instead of raising, so this is checked explicitly."
+            )
+
         zero = predicted_tokens.new_tensor(0.0)
         point = F.smooth_l1_loss(predicted_tokens, positive_tokens)
 
         preference = zero
-        if negative_tokens is not None:
+        if negative_tokens is not None and self.config.preference_weight != 0.0:
             resolved_negative_ranks = negative_ranks
             if resolved_negative_ranks is None and negative_metadata is not None:
                 resolved_negative_ranks = negative_rank_tensor(
@@ -730,9 +739,17 @@ def _reject_ordered_view_leakage(
     # The affine fit explains `view`, but only a *bounded-away-from-zero*
     # scale means the map is actually invertible per token. A near-zero scale
     # means `view` is close to a per-sample constant regardless of `ordered`
-    # (see the degenerate-fit note above) -- allow it.
-    view_magnitude = view.pow(2).mean().sqrt().clamp_min(1e-12)
-    ordered_magnitude = ordered.pow(2).mean().sqrt().clamp_min(1e-12)
+    # (see the degenerate-fit note above) -- allow it. Magnitudes are computed
+    # on the *centered* tensors (mean-subtracted along the token axis), not
+    # the raw values: a raw second moment is dominated by a large additive
+    # offset (e.g. `view = ordered + 1e6`), which would dilute
+    # `normalized_scale` toward zero and let an otherwise-obvious affine leak
+    # through purely because of its offset's magnitude. Centering removes
+    # that dependence, since a per-sequence constant cancels out exactly.
+    view_centered = view - view.mean(dim=-2, keepdim=True)
+    ordered_centered = ordered - ordered.mean(dim=-2, keepdim=True)
+    view_magnitude = view_centered.pow(2).mean().sqrt().clamp_min(1e-12)
+    ordered_magnitude = ordered_centered.pow(2).mean().sqrt().clamp_min(1e-12)
     normalized_scale = scale.abs() * ordered_magnitude / view_magnitude
     if bool((normalized_scale > _MIN_INVERTIBLE_SCALE_RATIO).any()):
         raise ValueError(

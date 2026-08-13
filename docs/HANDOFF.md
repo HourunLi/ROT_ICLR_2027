@@ -267,6 +267,42 @@ This package has been through several rounds of adversarial code audit
 test-suite execution). Findings and fixes, newest first, for whoever picks
 this up next:
 
+- **Round 6:** Five smaller, independent issues from an external review of
+  round 5's code, all reproduced before fixing:
+  - `forward()` called `F.smooth_l1_loss(predicted_tokens, positive_tokens)`
+    without checking their shapes matched. PyTorch broadcasts silently
+    instead of raising, so a `[1, 4, 8]` vs `[2, 4, 8]` mismatch (or any
+    other broadcastable-but-wrong shape) trained on a corrupted signal with
+    only a warning, easy to miss inside a real trainer. Fixed by validating
+    `predicted_tokens.shape == positive_tokens.shape` and rank 3 at the top
+    of `forward()`.
+  - The affine content-view leakage check normalized the fitted `scale` by
+    the view's raw (uncentered) magnitude, which grows with any additive
+    offset baked into the view. `view = ordered + 1000` (still fully
+    invertible, still leaking full order information) diluted
+    `normalized_scale` below the rejection threshold and was let through;
+    `view = ordered + 3` was correctly rejected. Fixed by computing both
+    magnitudes on the token-axis-centered tensors, which cancel out any
+    per-sequence constant exactly.
+  - `preference_weight=0.0` still ran `hierarchical_preference_loss`'s strict
+    `negative_ranks` validation whenever `negative_tokens` was passed, even
+    though the term contributes nothing to `total` at that weight -- blocking
+    ablations where the dataloader always carries negatives. Fixed by gating
+    the whole branch on `preference_weight != 0.0`, matching how
+    `set_alignment_weight` already gates its own branch.
+  - `make_order_negatives` checked `len(negatives) >= max_negatives_per_sample`
+    *after* appending a candidate, so `max_negatives_per_sample=0` (or
+    negative) still returned one negative before the check ever had a chance
+    to stop it. Fixed by checking before appending, and by rejecting negative
+    counts in `NegativeSampleConfig.__post_init__` (zero remains valid: "no
+    negatives").
+  - The fallback `sample_id` (used when a JSONL record has no `id`) was built
+    from Python's built-in `hash()`, which is randomized per process by
+    default (`PYTHONHASHSEED`), so re-running the same input-less-id dataset
+    produced different sample/negative ids on every process, breaking
+    reproducibility of anything keyed on them. Fixed with a
+    `hashlib.sha256`-based digest of an unambiguous `repr()` encoding.
+
 - **Round 5 (this round, external review of round 4's own code):** An outside
   review of round 4's changes found that round 4 had introduced new,
   independent problems while fixing the round-3 ones:

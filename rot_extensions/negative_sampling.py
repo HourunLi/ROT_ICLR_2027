@@ -8,6 +8,7 @@ but logically inverted render sequences.
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass, replace
 from typing import Any, Iterable, Mapping
 
@@ -43,7 +44,7 @@ class RotSample:
 
         sample_id = str(item.get("id", item.get("sample_id", "")))
         if not sample_id:
-            sample_id = str(abs(hash((item.get("question", ""), tuple(steps)))))
+            sample_id = _stable_sample_id(item.get("question", ""), steps)
 
         metadata = {
             key: value
@@ -61,13 +62,29 @@ class RotSample:
 
 @dataclass(frozen=True)
 class NegativeSampleConfig:
-    """Controls which temporal corruptions are generated."""
+    """Controls which temporal corruptions are generated.
+
+    `max_negatives_per_sample=0` is valid and means "generate no negatives"
+    (e.g. for a point-alignment-only ablation). Negative counts are rejected;
+    a count below zero is not a meaningful "fewer than none" request.
+    """
 
     include_reverse: bool = True
     include_adjacent_swap: bool = True
     include_rotation: bool = True
     max_negatives_per_sample: int = 3
     max_adjacent_swaps_per_sample: int = 3
+
+    def __post_init__(self) -> None:
+        if self.max_negatives_per_sample < 0:
+            raise ValueError(
+                f"`max_negatives_per_sample` must be >= 0, got {self.max_negatives_per_sample}"
+            )
+        if self.max_adjacent_swaps_per_sample < 0:
+            raise ValueError(
+                "`max_adjacent_swaps_per_sample` must be >= 0, got "
+                f"{self.max_adjacent_swaps_per_sample}"
+            )
 
 
 def make_order_negatives(
@@ -116,8 +133,13 @@ def make_order_negatives(
         )
 
     negatives: list[RotSample] = []
+    if config.max_negatives_per_sample <= 0:
+        return negatives
+
     seen = {sample.steps}
     for severity, corruption_family, corruption, steps in _balanced_candidates(buckets):
+        if len(negatives) >= config.max_negatives_per_sample:
+            break
         if steps in seen:
             continue
         seen.add(steps)
@@ -139,8 +161,6 @@ def make_order_negatives(
                 metadata=metadata,
             )
         )
-        if len(negatives) >= config.max_negatives_per_sample:
-            break
     return negatives
 
 
@@ -275,6 +295,22 @@ def _extract_preference_rank(item: RotSample | Mapping[str, Any]) -> float:
         if key in metadata:
             return float(metadata[key])
     raise ValueError("negative sample metadata must include `preference_rank` or `severity`")
+
+
+def _stable_sample_id(question: Any, steps: Iterable[Any]) -> str:
+    """Deterministic fallback id, stable across processes and runs.
+
+    Python's built-in `hash()` on strings is randomized per process (a
+    security feature, `PYTHONHASHSEED`) unless explicitly disabled, so using
+    it here would silently reassign a different id to the same
+    (question, steps) pair on every run -- including to the negatives
+    generated from it, since `make_order_negatives` derives negative ids from
+    `sample.sample_id`. `repr()` on the tuple gives an unambiguous (quote
+    -escaped) encoding, so distinct inputs cannot collide by concatenation.
+    """
+
+    canonical = repr((str(question), tuple(str(step) for step in steps)))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
 def _split_cot(cot: str) -> tuple[str, ...]:

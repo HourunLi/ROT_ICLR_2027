@@ -341,6 +341,62 @@ def test_composite_loss_returns_corrected_metrics():
     assert "loss/set_alignment" in metrics
 
 
+def test_composite_loss_rejects_mismatched_predicted_positive_shapes():
+    """`F.smooth_l1_loss` silently broadcasts mismatched shapes instead of
+    raising, which would silently miscompute the supervision signal. Every
+    shape mismatch on a real (non-broadcastable-by-design) axis must be
+    caught explicitly before reaching the loss function."""
+
+    predicted = torch.randn(2, 4, 8)
+    for bad_shape in [(1, 4, 8), (2, 1, 8), (2, 4, 1), (2, 4, 8, 1)]:
+        with pytest.raises(ValueError, match="shape"):
+            ROTAlignmentLoss()(predicted, torch.randn(*bad_shape))
+
+
+def test_affine_leakage_check_rejects_large_additive_offset():
+    """`view = ordered + huge_constant` is exactly as invertible-per-token
+    (and therefore order-preserving) as `view = ordered + small_constant`,
+    since a per-sequence constant offset is fully recoverable either way. The
+    fitted `scale` used to decide invertibility must not be normalized by a
+    magnitude that grows with the offset itself, or a large enough constant
+    would dilute it below the rejection threshold."""
+
+    target = torch.randn(2, 8, 8)
+    predicted = target + 0.05 * torch.randn_like(target)
+    loss_fn = ROTAlignmentLoss(ROTAlignmentConfig(set_alignment_weight=0.25))
+
+    for offset in (3.0, 100.0, 1000.0, 1e6):
+        with pytest.raises(ValueError, match="affine"):
+            loss_fn(
+                predicted,
+                target,
+                set_predicted_tokens=predicted + offset,
+                set_target_tokens=target + offset,
+            )
+
+
+def test_preference_branch_is_gated_by_its_own_weight():
+    """`preference_weight=0.0` must behave like the term is fully disabled --
+    including skipping the `negative_ranks` requirement -- so an ablation
+    dataloader that always carries negatives is not blocked by strict
+    validation for a loss term that contributes nothing to `total`. This
+    mirrors how `set_alignment_weight=0.0` already disables its own guards."""
+
+    target = torch.randn(2, 4, 8)
+    predicted = target + 0.05 * torch.randn_like(target)
+    negatives = torch.stack([target.roll(1, dims=1), torch.flip(target, dims=[1])], dim=1)
+    loss_fn = ROTAlignmentLoss(ROTAlignmentConfig(preference_weight=0.0))
+
+    output = loss_fn(predicted, target, negative_tokens=negatives)
+
+    assert output.preference.item() == 0.0
+    assert output.total.item() == pytest.approx(
+        ROTAlignmentConfig().point_alignment_weight
+        * torch.nn.functional.smooth_l1_loss(predicted, target).item(),
+        abs=1e-5,
+    )
+
+
 def test_maximum_mean_discrepancy_matches_reference_per_sample_loop():
     """Regression test for the batched-cdist rewrite: it must reproduce the
     original per-sample Python-loop computation exactly, including gradients.
