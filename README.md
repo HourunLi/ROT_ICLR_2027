@@ -120,6 +120,17 @@ default margins in a real training run.
   negatives before rendering/encoding.
 - `configs/rot_alignment.yaml`: default loss and curriculum weights.
 - `docs/HANDOFF.md`: zero-context handoff for humans and AI agents.
+- `rot_baseline/`: a vendored snapshot of the official RoT training code (see
+  `rot_baseline/VENDOR.md` for provenance/commit), used as the concrete
+  integration target for the two items below.
+- `rot_baseline/scripts/fsdp_utils.py` + `--strategy fsdp` on
+  `rot_baseline/scripts/train.py`: an additive FSDP2
+  (`torch.distributed.fsdp.fully_shard`, torch>=2.4) trainer adapter, alongside
+  the existing DeepSpeed path (unchanged, still the default). This is **Phase
+  1 only**: it gets multi-GPU training running with RoT's existing loss.
+  Wiring `rot_extensions`' losses into `rot_baseline`'s training loop is Phase
+  2 and has not started. See "Integration Notes" below and
+  `docs/HANDOFF.md` for what has and has not been validated.
 
 ## Quick Start
 
@@ -189,6 +200,45 @@ installed:
 python -m pytest
 ```
 
+## FSDP2 Multi-GPU Training (Phase 1, `rot_baseline/`)
+
+RoT's Qwen3-VL-4B-class backbone does not fit comfortably on one GPU, and the
+vendored baseline only shipped a DeepSpeed launch path. `rot_baseline/`
+now also supports FSDP2 (`torch.distributed.fsdp.fully_shard`, needs
+torch>=2.4) as an **additive, opt-in** strategy -- DeepSpeed remains the
+default and is untouched:
+
+```bash
+cd rot_baseline
+NUM_GPUS=4 ./run_train_stage1_fsdp.sh
+NUM_GPUS=4 ./run_train_stage2_fsdp.sh --stage1_checkpoint <path>  # see note below
+```
+
+or directly:
+
+```bash
+torchrun --nproc_per_node=4 scripts/train.py --config configs/stage1_config_qwen3vl_4b.yaml --strategy fsdp
+```
+
+This is **Phase 1 only**: it gets multi-GPU training running with RoT's
+*existing, unmodified* loss (`models/loss.py`), not `rot_extensions`'.
+Wiring `ROTAlignmentLoss` into `rot_baseline`'s per-sample training loop is
+Phase 2 and has not started (see `docs/HANDOFF.md`).
+
+**Honesty note:** this has only been logic-tested with single-process
+CPU/`gloo` smoke tests (`tests/test_fsdp_utils.py`, 9/9 passing) -- there is
+no multi-GPU hardware in this development environment. Real multi-rank
+sharding, NCCL collectives at scale, and end-to-end throughput/correctness
+have **not** been run. Before trusting a real training run: check the wrap-class
+detection log line (`resolve_fsdp_wrap_module_types`'s printed summary)
+actually matches your model's real decoder-layer class names, and watch for
+OOM at the first `fully_shard` unshard. `full_finetuning: true` checkpoints
+under FSDP are saved as a sharded DCP checkpoint directory
+(`fsdp_sharded/`), not the HF-format single file `scripts/evaluate.py` /
+`scripts/convert_to_safetensors.py` expect -- see
+`rot_baseline/scripts/fsdp_utils.py`'s module docstring and
+`docs/HANDOFF.md` for the full list of what's validated and what isn't.
+
 ## Reusable Paper Code Survey
 
 - RoT: official code is usable as the baseline:
@@ -213,9 +263,13 @@ python -m pytest
 
 ## Integration Notes
 
-The current repo is intentionally not a full fork of RoT. The recommended next
-step is to vendor or subtree the official RoT baseline, then wire this package
-into:
+`rot_baseline/` is now a vendored snapshot of the official RoT training code
+(see `rot_baseline/VENDOR.md`), and it has an additive FSDP2 multi-GPU trainer
+adapter (`--strategy fsdp`, see below). That adapter is **Phase 1**: it runs
+RoT's existing (unmodified) loss under FSDP2. `rot_extensions` itself is not
+yet wired into `rot_baseline` -- that's Phase 2, and the integration points
+below (`models/loss.py`, `scripts/train.py`) still describe *how* to do that
+wiring, not something already done:
 
 - `models/loss.py`: add `ROTAlignmentLoss` to the existing stable vision loss.
 - `scripts/train.py`: carry positive/negative rendered embeddings plus
