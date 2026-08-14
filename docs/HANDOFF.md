@@ -10,7 +10,12 @@ of copying an entire external baseline, this repo now contains a focused,
 testable extension layer under `rot_extensions/` plus docs and a data-prep CLI.
 
 The baseline to build on is official Render-of-Thought:
-`https://github.com/TencentBAC/RoT`.
+`https://github.com/TencentBAC/RoT`. It is now also vendored into this repo
+at `rot_baseline/` (see `rot_baseline/VENDOR.md` for the exact commit and
+provenance), which has an additive FSDP2 multi-GPU trainer adapter on top of
+it (Phase 1, RoT's existing loss only -- see "Vendored RoT Baseline + FSDP2
+Trainer Adapter" below). `rot_extensions` itself is still not wired into
+`rot_baseline`'s training loop; that is Phase 2 and has not started.
 
 ## User's Research Direction
 
@@ -171,7 +176,11 @@ MoFlow-IMLE:
 
 ## How To Wire Into Official RoT
 
-1. Bring in the official RoT code as a subtree, fork, or dependency.
+1. Done: the official RoT code is vendored at `rot_baseline/` (see
+   `rot_baseline/VENDOR.md`). Steps 2-8 below describe the still-unstarted
+   Phase 2 wiring (see "Vendored RoT Baseline + FSDP2 Trainer Adapter" above
+   for what Phase 1 already did, which is orthogonal: distributed-strategy
+   plumbing, not the loss).
 2. In stage 1, after the model emits predicted latent reasoning tokens and the
    vision encoder emits rendered target tokens, call:
 
@@ -230,11 +239,156 @@ python scripts/prepare_order_negatives.py \
    adjacent-swap negatives regardless of model quality, which can look like a
    training failure when it is really a scale/margin mismatch.
 
+## Vendored RoT Baseline + FSDP2 Trainer Adapter (Phase 1)
+
+The user asked to "attach a trainer adapter to the official `scripts/train.py`,
+using FSDP" (RoT's Qwen3-VL-4B-class backbone doesn't comfortably fit on one
+GPU). Three decisions were made explicit up front and drive everything below:
+
+1. **Phased scope.** Phase 1 (this section, done) = get FSDP2 multi-GPU
+   training running using RoT's *existing* loss, unmodified. Phase 2 (not
+   started) = wire `rot_extensions`' hierarchical preference / rollout loss
+   into `rot_baseline`'s training loop.
+2. **FSDP2, not FSDP1.** `torch.distributed.fsdp.fully_shard` /
+   `MixedPrecisionPolicy` (needs torch>=2.4), not the legacy
+   `FullyShardedDataParallel` class -- chosen for cleaner LoRA/PEFT
+   compatibility (no `use_orig_params=True` needed; original parameter FQNs
+   are the default).
+3. **Additive, not a replacement.** DeepSpeed stays the default and is
+   byte-for-byte unchanged; FSDP2 is opt-in via `--strategy fsdp`
+   (`--strategy` also accepts `auto` [default, original behavior],
+   `deepspeed`, `ddp`).
+
+### What was vendored and added
+
+- `rot_baseline/`: `cp -r` snapshot of `TencentBAC/RoT` (see
+  `rot_baseline/VENDOR.md` for the exact commit), `docs/` (project-page
+  images) dropped. Vendored rather than subtreed/submoduled because "attach
+  an adapter to the official script" only means something concrete against
+  real code to modify, test, and diff against.
+- `rot_baseline/scripts/fsdp_utils.py` (new): wrap-class detection
+  (`resolve_fsdp_wrap_module_types`, prefers the model's `_no_split_modules`,
+  falls back to a name heuristic and prints what it decided either way),
+  `apply_fsdp` (wraps each matching transformer block individually, then
+  wraps the model root -- required because `CoTCompressorV2.projection_head`
+  sits *outside* the wrapped backbone, and an unwrapped submodule's gradients
+  would silently never sync across ranks), and checkpoint gather/scatter
+  helpers built on `torch.distributed.checkpoint`
+  (`gather_submodule_state_dict`/`scatter_submodule_state_dict` for small
+  trainable subsets like `projection_head`, deliberately avoiding the
+  deprecated `get_model_state_dict(..., submodules=...)` parameter in favor of
+  gathering the full state dict and filtering client-side;
+  `gather_embedding_rows`/`scatter_embedding_rows`, DTensor-`full_tensor()`
+  -based, for the `<img_begin>`/`<img_end>` special-token embedding rows;
+  `gather_full_state_dict`/`save_sharded_checkpoint`/`load_sharded_checkpoint`
+  for full-model cases).
+- `rot_baseline/scripts/train.py`: `--strategy` CLI flag; `Trainer.__init__`
+  takes `strategy` and sets `self.use_fsdp`/`self.use_deepspeed` accordingly
+  (mutually exclusive); FSDP branch in the "standard PyTorch training" path
+  calls `fsdp_utils.apply_fsdp` before optimizer creation and skips the DDP
+  wrap; FSDP-aware branches added to `save_checkpoint`,
+  `_load_stage1_checkpoint`, `_resume_stage1_training`, and a new
+  `_resume_stage2_training_fsdp` (the existing `_resume_stage2_training` is
+  entirely DeepSpeed-`mp_rank_00_model_states.pt`-format-specific, so FSDP
+  gets its own resume path rather than reusing it). `train_epoch`/`train`
+  needed **zero** changes -- FSDP's mechanics (plain `loss.backward()`,
+  grad-accumulation via division, `clip_grad_norm_`, `optimizer.step()`) are
+  identical to the existing plain-DDP branch as long as `self.model_engine`
+  stays `None`, which it does under FSDP.
+- `rot_baseline/run_train_stage{1,2}_fsdp.sh` (new): `torchrun` launch
+  scripts mirroring the existing DeepSpeed scripts' flags/structure.
+- `tests/test_fsdp_utils.py` (parent repo, new): 9 tests, all passing.
+
+### Checkpoint format differences under `--strategy fsdp`
+
+Every rank must call the gather/scatter helpers below (they're collective);
+only the main process writes files.
+
+- **Stage 1** (`projection_head` + special tokens): same
+  `projection_head.bin`/`special_tokens.bin` file format as the non-FSDP
+  path, gathered via `gather_submodule_state_dict`/`gather_embedding_rows`.
+  Optimizer/scheduler for *resuming Stage 1 itself* are saved differently
+  from the non-FSDP path, though: `self.optimizer.state_dict()` on FSDP2
+  parameters holds DTensor-valued Adam state (`exp_avg`/`exp_avg_sq`), so
+  calling it directly and `torch.save`-ing the result would only capture
+  whichever rank happened to call it -- wrong and likely unloadable at a
+  different world size. Instead this uses the already-DCP-tested sharded
+  checkpoint path (`fsdp_utils.save_sharded_checkpoint`, written to
+  `fsdp_optimizer_shards/` under the checkpoint dir) for the optimizer, and a
+  plain `scheduler.bin` (LR schedulers hold no tensor state, so no DTensor
+  concern there).
+- **Stage 2, LoRA** (`enable_lora: true`): `gather_submodule_state_dict` on
+  `language_model` (a `PeftModel`) produces a dict keyed exactly like
+  `language_model.state_dict()`; PEFT's `PeftModel.save_pretrained(...,
+  state_dict=...)` accepts an externally-gathered state dict for exactly this
+  FSDP/DeepSpeed scenario, so the write path is a one-line change from the
+  non-FSDP code (verified this round-trips end to end, including that
+  `load_peft_weights()`'s reloaded keys need PEFT's own
+  `_insert_adapter_name_into_state_dict` before they'll match
+  `language_model.state_dict()`'s real keys -- the adapter name segment
+  (`.default.`) is dropped on save and must be reinserted on load, or
+  `strict=False` will silently accept the mismatch as "0 keys loaded").
+- **Stage 2, `full_finetuning: true`**: the small-subset gather approach
+  doesn't apply (the full backbone can be tens of GB; gathering it to one
+  rank risks OOM). Uses `fsdp_utils.save_sharded_checkpoint` instead, written
+  to `fsdp_sharded/` under the checkpoint dir. This is genuinely a
+  **different, non-HF format** -- a directory of per-rank shards, not a
+  single state-dict file -- and is **not** readable by
+  `scripts/evaluate.py` or `scripts/convert_to_safetensors.py` as-is.
+  Consolidating a sharded checkpoint into an HF-format file is not
+  implemented. (Note: even the pre-existing, non-FSDP plain-PyTorch path
+  never supported `full_finetuning: true` checkpointing at all -- only
+  DeepSpeed's own checkpoint format did, which `scripts/evaluate.py` reads
+  via `mp_rank_00_model_states.pt`. The FSDP path is a net improvement here,
+  not a regression, but the produced format is still not HF-compatible.)
+
+### What has and has not been validated
+
+No multi-GPU hardware is available in this development environment.
+Everything above was validated with single-process `gloo`-backend (CPU)
+smoke tests in `tests/test_fsdp_utils.py`
+(`dist.init_process_group(backend="gloo", rank=0, world_size=1)`), which
+exercises the real FSDP2/DCP/PEFT APIs and catches real logic and API-version
+bugs (it already caught one: `get_model_state_dict`'s `submodules=` parameter
+is deprecated and had to be replaced with a full-gather-plus-filter
+approach) -- but it does **not** exercise real multi-rank sharding, NCCL
+collectives at scale, or actual training throughput/memory behavior.
+**Treat the first real multi-GPU run as the actual test, not a formality**,
+and specifically watch:
+
+- `resolve_fsdp_wrap_module_types`'s printed summary actually matches the
+  real Qwen3-VL/Qwen2.5-VL decoder-layer class names in `_no_split_modules`
+  (or the fallback heuristic's output, if that attribute is missing) --
+  wrapping the wrong (or zero) classes still "works" but silently loses the
+  per-layer communication/compute overlap FSDP is supposed to provide, or in
+  the zero-match case, replicates the whole model per rank instead of
+  sharding it.
+- OOM at the moment `fully_shard` first unshards a layer during the initial
+  forward pass.
+- Checkpoint save/load actually round-tripping on the real model (LoRA and,
+  if used, full-finetuning) before relying on it for a long run -- the
+  logic has been verified, but never against the real ~4B-parameter
+  Qwen3-VL model or a real multi-rank `DeviceMesh`.
+- `_resume_stage2_training_fsdp`'s LoRA branch assumes a single default
+  adapter (`model.language_model.active_adapter`); it has not been exercised
+  against a multi-adapter setup.
+
 ## Near-Term TODOs
 
+- Wire `ROTAlignmentLoss` into `rot_baseline`'s `CoTCompressor(V2).forward()`
+  per-sample loop (Phase 2, explicitly deferred -- Phase 1 above only touched
+  the trainer's distributed-strategy plumbing, not the loss). `forward()`
+  processes one sample at a time via `compress_cot(cot_text)`
+  (render + encode, frozen/no_grad); negatives can be produced by rendering
+  differently-ordered `cot_text` strings (from
+  `rot_extensions.negative_sampling.make_order_negatives`) through that same
+  call, and `ROTAlignmentLoss` should be invoked per-sample (batch=1) inside
+  the existing loop, matching how it already operates internally.
+- Validate the Phase 1 FSDP2 trainer adapter on real multi-GPU hardware (see
+  "What has and has not been validated" above) -- nothing beyond
+  single-process CPU logic tests has been run.
 - Add a collator that explicitly returns anchor/positive/negative groups after
   RoT rendering and vision encoding, including `negative_rank_tensor(...)`.
-- Add a minimal trainer adapter for official RoT `scripts/train.py`.
 - Add action-word replacement and segment-mismatch negatives when the dataset
   has structured step/action annotations. Segment-mismatch negatives may be
   variable-length; pad/mask support must be added before feeding them to the
