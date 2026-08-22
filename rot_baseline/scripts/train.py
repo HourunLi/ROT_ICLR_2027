@@ -65,74 +65,103 @@ import scripts.fsdp_utils as fsdp_utils
 
 
 class CoTDataset(Dataset):
-    """CoT 数据集"""
+    """CoT 数据集，支持正样本和 order-negative 负样本。
+
+    当 data_file 包含 is_negative 字段时（由 scripts/prepare_order_negatives.py 生成），
+    数据集自动把同一个 anchor（相同 id）的 positive + negatives 打包为一个样本，
+    供 ROTAlignmentLoss 的 hierarchical preference loss 使用。
+
+    当 data_file 是普通 JSONL（无负样本）时，行为与原版完全一致。
+    """
 
     def __init__(self, data_file: str, tokenizer=None, silent: bool = False):
-        """
-        Args:
-            data_file: 预处理后的数据文件路径
-            tokenizer: tokenizer对象，用于获取eos_token_id和应用chat template
-            silent: 是否静默模式（多卡训练时避免重复输出）
-        """
-        self.data = []
         self.tokenizer = tokenizer
-        
+        self._samples: List[Dict[str, Any]] = []  # final grouped samples
+
+        raw: List[Dict[str, Any]] = []
         with open(data_file, "r", encoding="utf-8") as f:
             for line in f:
-                self.data.append(json.loads(line.strip()))
+                line = line.strip()
+                if line:
+                    raw.append(json.loads(line))
 
-        if not silent:
-            print(f"✓ Loaded {len(self.data)} samples from {data_file}")
-            if tokenizer is not None:
-                eos_token = tokenizer.eos_token if hasattr(tokenizer, 'eos_token') else None
-                print(f"  Using Qwen3-VL chat template with EOS token: {eos_token}")
+        # Detect whether the file contains negatives (has is_negative field)
+        has_negatives = any("is_negative" in r for r in raw[:10])
+
+        if has_negatives:
+            # Group by sample id: positives + their negatives
+            from collections import defaultdict
+            groups: Dict[Any, Dict] = {}  # id -> {positive, negatives}
+            for r in raw:
+                # Negatives are written as "{anchor_id}::neg::{corruption}";
+                # group them back to the anchor so preference loss sees (pos, negs).
+                sid = r.get("parent_id", r.get("anchor_id", r.get("id", r.get("sample_id"))))
+                if r.get("is_negative", False) and isinstance(sid, str) and "::neg::" in sid:
+                    sid = sid.split("::neg::", 1)[0]
+                if sid not in groups:
+                    groups[sid] = {"positive": None, "negatives": []}
+                if not r.get("is_negative", False):
+                    groups[sid]["positive"] = r
+                else:
+                    groups[sid]["negatives"].append(r)
+            # Only keep groups that have a positive
+            for sid, grp in groups.items():
+                if grp["positive"] is not None:
+                    self._samples.append(grp)
+            if not silent:
+                neg_counts = [len(g["negatives"]) for g in self._samples]
+                avg_neg = sum(neg_counts) / len(neg_counts) if neg_counts else 0
+                print(f"✓ Loaded {len(self._samples)} anchor samples (avg {avg_neg:.1f} negatives each) from {data_file}")
+        else:
+            # Plain JSONL: each row becomes its own sample with no negatives
+            for r in raw:
+                self._samples.append({"positive": r, "negatives": []})
+            if not silent:
+                print(f"✓ Loaded {len(self._samples)} samples from {data_file}")
+
+        if not silent and tokenizer is not None:
+            eos_token = getattr(tokenizer, "eos_token", None)
+            print(f"  Using Qwen3-VL chat template with EOS token: {eos_token}")
 
     def __len__(self):
-        return len(self.data)
+        return len(self._samples)
 
     def __getitem__(self, idx):
-        item = self.data[idx]
-        
-        question = item["question"]
-        cot = item["cot"]
-        answer = item["answer"]
-        
-        # 应用Qwen3-VL的chat template格式
-        # 格式：<|im_start|>system\n系统提示<|im_end|>\n<|im_start|>user\n问题<|im_end|>\n<|im_start|>assistant\n回答<|im_end|>
-        # "You are a helpful assistant. The final output format is as follows: Answer: <answer>. <|im_end|>\n"
-        
-        # 构建格式化的question（包含system和user部分）
-        '''
-        formatted_question = (
-            "<|im_start|>system\n"
-            "You are a helpful assistant. The final output format is as follows: Answer: <answer>. <|im_end|>\n"
-            f"<|im_start|>user\n{question}<|im_end|>\n"
-            "<|im_start|>assistant\n"
-        )
-        '''
+        grp = self._samples[idx]
+        pos = grp["positive"]
+        negs = grp["negatives"]
+
+        question = pos["question"]
+        cot = pos["cot"]
+        answer = pos["answer"]
+
         formatted_question = question
-        # 构建格式化的CoT（思维链推理过程）
         formatted_cot = cot
-        # 构建格式化的answer，在末尾添加<|im_end|>
-        # <|im_end|>在Qwen3-VL中会被tokenizer转换为eos_token_id
-        # formatted_answer = "### " + answer + "<|im_end|>"
-        formatted_answer = "### " + answer + " "
+        formatted_answer = "### " + str(answer) + " "
+
+        # Negative CoTs sorted by severity (preference_rank ascending)
+        sorted_negs = sorted(negs, key=lambda n: n.get("preference_rank", n.get("severity", 0)))
+        negative_cots   = [n["cot"] for n in sorted_negs]
+        negative_ranks  = [float(n.get("preference_rank", n.get("severity", i + 1)))
+                           for i, n in enumerate(sorted_negs)]
+
         return {
             "question": formatted_question,
             "cot": formatted_cot,
             "answer": formatted_answer,
+            "negative_cots": negative_cots,    # List[str], may be empty
+            "negative_ranks": negative_ranks,  # List[float], may be empty
         }
 
 
-def collate_fn(batch: List[Dict[str, Any]]) -> Dict[str, List[str]]:
-    """
-    批量数据整理
-    由于每个样本的 CoT 长度不同，我们不做 padding，直接返回列表
-    """
+def collate_fn(batch: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """批量数据整理。支持负样本字段，也向后兼容无负样本的纯正样本数据。"""
     return {
-        "questions": [item["question"] for item in batch],
-        "cots": [item["cot"] for item in batch],
-        "answers": [item["answer"] for item in batch],
+        "questions":      [item["question"] for item in batch],
+        "cots":           [item["cot"] for item in batch],
+        "answers":        [item["answer"] for item in batch],
+        "negative_cots":  [item.get("negative_cots", []) for item in batch],
+        "negative_ranks": [item.get("negative_ranks", []) for item in batch],
     }
 
 
@@ -357,6 +386,11 @@ class Trainer:
         self.vision_loss_weight = config["training"]["loss_weights"].get("vision_loss_weight", 1.0)
         self.lm_loss_weight = config["training"]["loss_weights"].get("lm_loss_weight", 1.0)
 
+        # ROT Alignment Loss placeholders（tokenizer / dataset 就绪后再真正初始化）
+        rot_cfg = config.get("rot_alignment", {})
+        self.rot_alignment_enabled = rot_cfg.get("enabled", False)
+        self.rot_loss_fn = None
+
         if self.is_main_process:
             print(f"  Model config:")
             print(f"    - Use projection head: {config['training'].get('use_projection_head', True)}")
@@ -381,6 +415,45 @@ class Trainer:
         train_file = Path(config["data"]["processed_dir"]) / f"{config['data']['dataset_name']}_train_processed.jsonl"
         # 非主进程使用静默模式，传入tokenizer以应用chat template
         self.train_dataset = CoTDataset(train_file, tokenizer=self.tokenizer, silent=not self.is_main_process)
+
+        # ROT Alignment Loss（可选，Stage 2/3 启用；必须在 tokenizer/dataset 之后）
+        if self.rot_alignment_enabled:
+            import sys as _sys
+            _sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+            from rot_extensions import ROTAlignmentLoss, ROTAlignmentConfig, RolloutAlignmentConfig
+            rollout_sub = rot_cfg.get("rollout", {})
+            rot_alignment_config = ROTAlignmentConfig(
+                point_alignment_weight=rot_cfg.get("point_alignment_weight", 1.0),
+                preference_weight=rot_cfg.get("preference_weight", 0.5),
+                set_alignment_weight=rot_cfg.get("set_alignment_weight", 0.0),
+                rollout_alignment_weight=rot_cfg.get("rollout_alignment_weight", 0.0),
+                order_margin=rot_cfg.get("order_margin", 0.04),
+                hierarchy_margin=rot_cfg.get("hierarchy_margin", 0.02),
+                require_negative_ranks=rot_cfg.get("require_negative_ranks", True),
+                require_set_content_views=rot_cfg.get("require_set_content_views", True),
+                rollout=RolloutAlignmentConfig(
+                    warmup_steps=rollout_sub.get("warmup_steps", 1000),
+                    ramp_steps=rollout_sub.get("ramp_steps", 8000),
+                    start_weight=rollout_sub.get("start_weight", 0.0),
+                    end_weight=rollout_sub.get("end_weight", 1.0),
+                    loss_type=rollout_sub.get("loss_type", "chamfer"),
+                    detach_target=rollout_sub.get("detach_target", True),
+                ),
+            )
+            self.rot_loss_fn = ROTAlignmentLoss(rot_alignment_config).to(self.device)
+            neg_data_file = rot_cfg.get("data_file_with_negatives")
+            if neg_data_file and Path(neg_data_file).exists():
+                self.train_dataset = CoTDataset(
+                    neg_data_file, tokenizer=self.tokenizer, silent=not self.is_main_process
+                )
+                if self.is_main_process:
+                    print(f"  ROT alignment: loading negative-augmented data from {neg_data_file}")
+            elif neg_data_file and self.is_main_process:
+                print(f"  ⚠ ROT alignment enabled but negative data file not found: {neg_data_file}")
+                print(f"     Run: python scripts/prepare_order_negatives.py --input ... --output {neg_data_file}")
+            if self.is_main_process:
+                print(f"  ROT alignment: enabled (preference={rot_alignment_config.preference_weight}, "
+                      f"rollout={rot_alignment_config.rollout_alignment_weight})")
 
         # 计算训练步数（需要先创建临时 DataLoader 或使用数据集长度）
         # 对于 DeepSpeed，我们需要先创建一个临时 DataLoader 来计算步数
@@ -820,40 +893,82 @@ class Trainer:
                 continue
 
             # 批量处理
-            questions = batch["questions"]
-            cots = batch["cots"]
-            answers = batch["answers"]
+            questions       = batch["questions"]
+            cots            = batch["cots"]
+            answers         = batch["answers"]
+            negative_cots   = batch.get("negative_cots", [[] for _ in questions])
+            negative_ranks  = batch.get("negative_ranks", [[] for _ in questions])
 
             # 前向传播（批量）
+            fwd_kwargs = dict(question_texts=questions, cot_texts=cots, answer_texts=answers, return_loss=True)
+            if self.rot_alignment_enabled:
+                fwd_kwargs["negative_cot_texts"] = negative_cots
             if self.model_engine is not None:
-                # DeepSpeed 模式下
-                outputs = self.model_engine(
-                    question_texts=questions, cot_texts=cots, answer_texts=answers, return_loss=True
-                )
+                outputs = self.model_engine(**fwd_kwargs)
             else:
-                outputs = self.model(question_texts=questions, cot_texts=cots, answer_texts=answers, return_loss=True)
+                outputs = self.model(**fwd_kwargs)
 
-            loss = outputs["loss"]
+            loss        = outputs["loss"]
             vision_loss = outputs.get("vision_loss", None)
-            lm_loss = outputs.get("lm_loss", None)
+            lm_loss     = outputs.get("lm_loss", None)
+
+            # ROT alignment loss (added on top of baseline loss)
+            rot_metrics: Dict[str, float] = {}
+            if self.rot_alignment_enabled and self.rot_loss_fn is not None:
+                predicted_tokens  = outputs.get("predicted_tokens")   # [B, T, D] or None
+                positive_tokens   = outputs.get("positive_tokens")    # [B, T, D] or None
+                negative_tokens   = outputs.get("negative_tokens")    # [B, N, T, D] or None
+                if predicted_tokens is not None and positive_tokens is not None:
+                    # Build negative_ranks tensor [B, N] aligned to padded negative_tokens.
+                    neg_rank_tensor = None
+                    if negative_tokens is not None:
+                        import torch as _torch
+                        bsz, n_neg = negative_tokens.shape[:2]
+                        rank_mat = _torch.zeros(
+                            bsz, n_neg, device=predicted_tokens.device, dtype=_torch.float32
+                        )
+                        for i, rks in enumerate(negative_ranks):
+                            rks = list(rks or [])
+                            for j, rk in enumerate(rks[:n_neg]):
+                                rank_mat[i, j] = float(rk)
+                            # Padded slots (no real negative) get strictly worse ranks
+                            # so hierarchical preference still sees ordered severity.
+                            if len(rks) == 0:
+                                for j in range(n_neg):
+                                    rank_mat[i, j] = float(j + 1)
+                            elif len(rks) < n_neg:
+                                base = float(max(rks))
+                                for j in range(len(rks), n_neg):
+                                    rank_mat[i, j] = base + float(j - len(rks) + 1)
+                        neg_rank_tensor = rank_mat
+
+                    try:
+                        rot_out = self.rot_loss_fn(
+                            predicted_tokens=predicted_tokens,
+                            positive_tokens=positive_tokens,
+                            negative_tokens=negative_tokens,
+                            negative_ranks=neg_rank_tensor,
+                            step=self.global_step,
+                        )
+                        loss = loss + rot_out.total
+                        rot_metrics = rot_out.metrics()
+                    except Exception as _e:
+                        if self.is_main_process:
+                            print(f"  ⚠ ROTAlignmentLoss skipped this step: {_e}")
 
             if loss is not None:
-                # DeepSpeed 自动处理梯度累积和反向传播
                 if self.model_engine is not None:
                     self.model_engine.backward(loss)
                     self.model_engine.step()
                 else:
-                    # 标准 PyTorch 训练
                     loss = loss / self.config["training"]["gradient_accumulation_steps"]
                     loss.backward()
 
-                # 只保留loss的数值，不保留tensor引用
                 loss_value = loss.item()
                 if self.model_engine is None:
                     loss_value = loss_value * self.config["training"]["gradient_accumulation_steps"]
                 epoch_losses.append(loss_value)
 
-                # 记录分项loss
                 if vision_loss is not None:
                     epoch_vision_losses.append(vision_loss.item())
                 if lm_loss is not None:
@@ -892,11 +1007,12 @@ class Trainer:
                             self.writer.add_scalar("Step/vision_loss", current_vision_loss, self.global_step)
                             self.writer.add_scalar("Step/lm_loss", current_lm_loss, self.global_step)
                             self.writer.add_scalar("Step/learning_rate", self.scheduler.get_last_lr()[0], self.global_step)
-                            # 定期刷新 TensorBoard（每10个step）
+                            for _k, _v in rot_metrics.items():
+                                self.writer.add_scalar(f"ROT/{_k}", _v, self.global_step)
                             if self.global_step % 10 == 0:
                                 self.writer.flush()
                         except Exception as e:
-                            if self.global_step % 100 == 0:  # 每100步只打印一次警告，避免刷屏
+                            if self.global_step % 100 == 0:
                                 print(f"⚠️  Warning: Failed to write to TensorBoard: {e}", flush=True)
                     
                     # 定期打印日志和记录文件（仅主进程）- 单卡训练模式
@@ -967,6 +1083,8 @@ class Trainer:
                     self.writer.add_scalar("Step/vision_loss", current_vision_loss, self.global_step)
                     self.writer.add_scalar("Step/lm_loss", current_lm_loss, self.global_step)
                     self.writer.add_scalar("Step/learning_rate", current_lr, self.global_step)
+                    for _k, _v in rot_metrics.items():
+                        self.writer.add_scalar(f"ROT/{_k}", _v, self.global_step)
 
                 # 定期清理显存
                 if self.global_step % 10 == 0:
@@ -1207,7 +1325,20 @@ class Trainer:
         if self.model_engine is not None:
             model_to_check = self.model_engine.module
         is_stage1 = not getattr(model_to_check, 'stage2_mode', False)
-        
+
+        # 先清理旧 checkpoint，给新 checkpoint 腾出空间。
+        # 只保留 keep_last_n - 1 个旧的，新 ckpt 写完后再调一次确认最终数量。
+        if self.is_main_process and "checkpoint_step_" in name:
+            keep_last_n = self.config["logging"].get("keep_last_n_checkpoints", 1)
+            existing = sorted(
+                [d for d in self.output_dir.glob("checkpoint_step_*") if d.is_dir()],
+                key=lambda x: x.stat().st_mtime,
+            )
+            to_delete = existing[:max(0, len(existing) - max(keep_last_n - 1, 0))]
+            for old_dir in to_delete:
+                shutil.rmtree(old_dir, ignore_errors=True)
+                print(f"  [pre-save cleanup] Removed {old_dir.name}", flush=True)
+
         # DeepSpeed 检查点保存
         if self.model_engine is not None:
             # 重要：DeepSpeed 分布式训练中，所有进程都需要参与保存检查点

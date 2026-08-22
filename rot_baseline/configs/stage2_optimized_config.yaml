@@ -82,15 +82,15 @@ logging:
   log_interval: 5
   save_interval: 200
   checkpoint_dir: "output/checkpoints/stage2_optimized"
-  keep_last_n_checkpoints: 2
+  keep_last_n_checkpoints: 1
 
-  stage1_checkpoint: "output/checkpoints/stage1/checkpoint_epoch_2"
+  stage1_checkpoint: "output/checkpoints/stage1/best_model"
 
 rot_alignment:
   enabled: true  # OPTIMIZED: ROTAlignmentLoss on
   data_file_with_negatives: "data/GSM8k-Aug-NL/gsm8kaug_train_with_negatives.jsonl"
-  point_alignment_weight: 1.0
-  preference_weight: 0.5
+  point_alignment_weight: 0.0     # Stage2: preference-only story
+  preference_weight: 1.0
   set_alignment_weight: 0.0       # disabled until ablation confirms it's safe
   rollout_alignment_weight: 0.0   # Stage 2 only; enable in Stage 3
   # Calibrated 2026-08-19: tokens=32 typical=0.080, achievable=0.159

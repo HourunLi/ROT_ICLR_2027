@@ -48,3 +48,7 @@ Thumbs.db
 # Output directories
 outputs/
 results/
+output/
+data/GSM8k-Aug-NL/*.jsonl
+!data/GSM8k-Aug-NL/example_*_processed.jsonl
+ckpt/

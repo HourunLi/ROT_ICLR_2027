@@ -203,6 +203,7 @@ class CoTCompressor(nn.Module):
         cot_texts,  # Union[str, List[str]]
         answer_texts=None,  # Optional[Union[str, List[str]]]
         return_loss: bool = True,
+        negative_cot_texts=None,  # Optional[List[List[str]]]
     ) -> Dict[str, Any]:
         """
         Args:
@@ -210,15 +211,18 @@ class CoTCompressor(nn.Module):
             cot_texts
             answer_texts
             return_loss
+            negative_cot_texts: per-sample list of negative CoT strings (optional)
 
         Returns:
-            outputs: loss, vision_loss, lm_loss etc.
+            outputs: loss, vision_loss, lm_loss, predicted/positive/negative tokens etc.
         """
         if isinstance(question_texts, str):
             question_texts = [question_texts]
             cot_texts = [cot_texts]
             if answer_texts is not None:
                 answer_texts = [answer_texts]
+            if negative_cot_texts is not None and negative_cot_texts and isinstance(negative_cot_texts[0], str):
+                negative_cot_texts = [negative_cot_texts]
 
         batch_size = len(question_texts)
         
@@ -321,7 +325,7 @@ class CoTCompressor(nn.Module):
         else:
             vision_loss = torch.stack(all_vision_losses).mean()
 
-        del target_vision_embeds_list, all_vision_losses
+        del all_vision_losses
 
         lm_loss = None
         
@@ -416,15 +420,82 @@ class CoTCompressor(nn.Module):
                 elif lm_loss is not None:
                     total_loss = self.lm_loss_weight * lm_loss
         
+        def _pad_and_stack(emb_list, max_t=None):
+            """Pad variable-length [1,T,D] embeds to [B,Tmax,D]."""
+            if not emb_list:
+                return None
+            if max_t is None:
+                max_t = max(e.shape[1] for e in emb_list)
+            d = emb_list[0].shape[-1]
+            device = emb_list[0].device
+            dtype = emb_list[0].dtype
+            out = torch.zeros(len(emb_list), max_t, d, device=device, dtype=dtype)
+            for i, e in enumerate(emb_list):
+                t = min(e.shape[1], max_t)
+                out[i, :t] = e.squeeze(0)[:t, :]
+            return out
+
+        # Encode negatives first (if any), then pad predicted/positive/negative to a
+        # shared token length so ROTAlignmentLoss shape checks pass.
+        per_sample_negs = None
+        max_n = 0
+        neg_max_t = 1
+        if negative_cot_texts is not None:
+            per_sample_negs = []
+            for neg_list in negative_cot_texts:
+                neg_embeds = []
+                for neg_cot in (neg_list or []):
+                    with torch.no_grad():
+                        emb, _ = self.compress_cot(neg_cot)
+                        if emb.dim() == 2:
+                            emb = emb.unsqueeze(0)
+                        neg_embeds.append(emb.detach())
+                per_sample_negs.append(neg_embeds)
+                max_n = max(max_n, len(neg_embeds))
+                if neg_embeds:
+                    neg_max_t = max(neg_max_t, max(e.shape[1] for e in neg_embeds))
+
+        pos_max_t = max(e.shape[1] for e in target_vision_embeds_list) if target_vision_embeds_list else 1
+        pred_max_t = max(e.shape[1] for e in all_predicted_vision_embeds) if all_predicted_vision_embeds else 1
+        shared_max_t = max(pos_max_t, pred_max_t, neg_max_t if max_n > 0 else 1)
+
+        predicted_tokens = _pad_and_stack(all_predicted_vision_embeds, shared_max_t)
+        positive_tokens = _pad_and_stack(target_vision_embeds_list, shared_max_t)
+
+        negative_tokens = None
+        if per_sample_negs is not None and max_n > 0:
+            d = None
+            device = model_device
+            dtype = torch.bfloat16
+            for neg_embeds in per_sample_negs:
+                if neg_embeds:
+                    d = neg_embeds[0].shape[-1]
+                    device = neg_embeds[0].device
+                    dtype = neg_embeds[0].dtype
+                    break
+            if d is None:
+                d = self.hidden_dim
+            padded_samples = []
+            for neg_embeds in per_sample_negs:
+                sample = torch.zeros(max_n, shared_max_t, d, device=device, dtype=dtype)
+                for j, e in enumerate(neg_embeds):
+                    t = min(e.shape[1], shared_max_t)
+                    sample[j, :t] = e.squeeze(0)[:t, :]
+                padded_samples.append(sample)
+            negative_tokens = torch.stack(padded_samples, dim=0)  # [B, N, T, D]
+
         result = {
             "loss": total_loss,
             "vision_loss": vision_loss.detach() if vision_loss is not None else None,
             "lm_loss": lm_loss.detach() if lm_loss is not None else None,
             "predicted_vision_embeds": None,
             "target_vision_embeds": None,
-            "num_vision_tokens": num_vision_tokens_list,  
+            "num_vision_tokens": num_vision_tokens_list,
+            "predicted_tokens": predicted_tokens,
+            "positive_tokens": positive_tokens,
+            "negative_tokens": negative_tokens,
         }
-        del all_question_embeds, all_predicted_vision_embeds
+        del all_question_embeds, all_predicted_vision_embeds, target_vision_embeds_list
         del embed_tokens, num_vision_tokens_list
 
         return result

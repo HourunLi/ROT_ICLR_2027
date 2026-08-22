@@ -89,6 +89,38 @@ class OCRVisionEncoder(nn.Module):
             for param in model.parameters():
                 param.requires_grad = False
 
+    @staticmethod
+    def _clamp_aspect_ratio(image: Image.Image, max_ratio: float = 170.0) -> Image.Image:
+        """Clamp image aspect ratio so that after Qwen's smart_resize (rounds to multiples
+        of 28) the resulting ratio stays well below the 200:1 hard limit.
+
+        Reasoning: smart_resize rounds each dim to the nearest multiple of 28. For
+        h=32 → h_bar=28; for w, w_bar can be up to round(w/28)*28.  We need
+        w_bar / h_bar ≤ 199.  Since h_bar ≥ 28 and rounding can reduce h by up
+        to 14, a conservative safe input ratio is 170.
+        Also ensure height ≥ 28 so the image is always at least one patch tall.
+        """
+        # Ensure minimum height of 28 pixels (one patch)
+        w, h = image.size
+        if h < 28:
+            scale = 28 / h
+            new_w, new_h = max(1, int(w * scale)), 28
+            image = image.resize((new_w, new_h), Image.LANCZOS)
+            w, h = image.size
+        if w == 0 or h == 0:
+            return image
+        ratio = max(w, h) / min(w, h)
+        if ratio <= max_ratio:
+            return image
+        # Scale the longer side down so ratio == max_ratio
+        if w >= h:
+            new_w = int(max_ratio * h)
+            image = image.resize((new_w, h), Image.LANCZOS)
+        else:
+            new_h = int(max_ratio * w)
+            image = image.resize((w, new_h), Image.LANCZOS)
+        return image
+
     def encode_image(self, image: Image.Image, image_size: int = 1024) -> torch.Tensor:
         """
         将图像编码为压缩的 vision embeddings (基于 Qwen3-VL)
@@ -102,6 +134,9 @@ class OCRVisionEncoder(nn.Module):
         """
         from qwen_vl_utils import process_vision_info
         from transformers import AutoProcessor
+
+        # Clamp aspect ratio before passing to processor (Qwen3-VL rejects > 200:1 even after smart_resize rounding)
+        image = self._clamp_aspect_ratio(image)
 
         # 使用 Qwen3-VL 的官方 processor 处理图像
         if not hasattr(self, "processor"):
@@ -133,26 +168,47 @@ class OCRVisionEncoder(nn.Module):
             text=[text], images=image_inputs, videos=video_inputs, padding=True, return_tensors="pt"
         )
 
-        # 获取模型实际所在的设备
-        # 在 DeepSpeed 包装的情况下，需要从模型参数获取设备
+        # 获取视觉塔与设备。Stage2 启用 LoRA 后 mllm_model 会被 PeftModel 包装，
+        # `.visual` 可能在 base_model / get_base_model() 下面，需要逐层解包。
         model = self.mllm_model
-        try:
-            # 尝试从模型参数获取设备
-            if hasattr(model, "visual"):
-                vision_tower = model.visual
-            elif hasattr(model, "model") and hasattr(model.model, "visual"):
-                vision_tower = model.model.visual
-            else:
-                raise AttributeError("Cannot find visual encoder in the model")
 
-            # 获取 vision_tower 的参数所在的设备
+        def _resolve_vision_tower(root):
+            queue = [root]
+            seen = set()
+            while queue:
+                cur = queue.pop(0)
+                if cur is None or id(cur) in seen:
+                    continue
+                seen.add(id(cur))
+                if hasattr(cur, "visual") and cur.visual is not None:
+                    return cur.visual
+                if hasattr(cur, "model") and hasattr(cur.model, "visual") and cur.model.visual is not None:
+                    return cur.model.visual
+                for attr in ("get_base_model", "base_model", "model", "module"):
+                    if not hasattr(cur, attr):
+                        continue
+                    child = getattr(cur, attr)
+                    # Only invoke true methods (e.g. get_base_model). nn.Module is
+                    # callable too — calling it would run forward() with no args.
+                    if attr == "get_base_model" and callable(child) and not isinstance(child, nn.Module):
+                        try:
+                            child = child()
+                        except TypeError:
+                            continue
+                    if child is not None:
+                        queue.append(child)
+            return None
+
+        vision_tower = _resolve_vision_tower(model)
+        if vision_tower is None:
+            raise AttributeError("Cannot find visual encoder in the (possibly Peft-wrapped) model")
+
+        try:
             vision_device = next(vision_tower.parameters()).device
-        except (StopIteration, AttributeError):
-            # 如果无法获取，尝试从整个模型获取
+        except StopIteration:
             try:
                 vision_device = next(model.parameters()).device
-            except (StopIteration, AttributeError):
-                # 最后回退到 self.device
+            except StopIteration:
                 if isinstance(self.device, str):
                     vision_device = torch.device(self.device)
                 else:
@@ -211,9 +267,14 @@ class OCRVisionEncoder(nn.Module):
             if self.model_class == Qwen2_5_VLForConditionalGeneration:
                 vision_embeddings = vision_outputs
             elif self.model_class == Qwen3VLForConditionalGeneration:
-                vision_embeddings = (
-                    vision_outputs.last_hidden_state if hasattr(vision_outputs, "last_hidden_state") else vision_outputs[0]
-                )
+                # transformers>=5.x puts merged vision tokens in pooler_output
+                # (text-space dim, e.g. 2560); last_hidden_state stays pre-merger.
+                if hasattr(vision_outputs, "pooler_output") and vision_outputs.pooler_output is not None:
+                    vision_embeddings = vision_outputs.pooler_output
+                elif hasattr(vision_outputs, "last_hidden_state"):
+                    vision_embeddings = vision_outputs.last_hidden_state
+                else:
+                    vision_embeddings = vision_outputs[0]
             else: raise ValueError(f"Unsupported model class: {self.model_class}")
             # 确保 vision_embeddings 在正确的设备上
             if vision_embeddings.device != vision_device:
@@ -232,7 +293,15 @@ class OCRVisionEncoder(nn.Module):
     def get_language_model(self):
         """返回语言模型"""
         if self.use_custom_llm:
-            return self.mllm_model.language_model
+            # transformers>=5.x nests text backbone under `.model.language_model`;
+            # older Qwen3-VL builds exposed `.language_model` directly.
+            if hasattr(self.mllm_model, "language_model"):
+                return self.mllm_model.language_model
+            if hasattr(self.mllm_model, "model") and hasattr(self.mllm_model.model, "language_model"):
+                return self.mllm_model.model.language_model
+            raise AttributeError(
+                f"{type(self.mllm_model).__name__} has no language_model attribute"
+            )
         else:
             return self.ocr_model
 
